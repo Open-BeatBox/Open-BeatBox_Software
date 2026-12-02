@@ -27,6 +27,8 @@ class CanManager:
         silent=False,
         led : Led | None = None,
         debug=True,
+        standby_pin=None,
+        reset_pin=None,
     ):
         """
         CAN Manager for CircuitPython using MCP2515
@@ -34,6 +36,9 @@ class CanManager:
         Parameters:
         - tx_schedule_period: scheduling target time in seconds between TX task iterations
         - rx_schedule_period: scheduling target time in seconds between RX task iterations
+        - standby_pin / reset_pin: optional GPIOs of the MCP25625 STBY and RESET lines. When given,
+          they are driven low (transceiver active) and high (out of reset) before the CAN bus is
+          set up, instead of relying on the board pull resistors against the RP2040 default pulls.
 
         """
         self.spi = None
@@ -41,6 +46,8 @@ class CanManager:
         self.can_id = can_id
         self.matches = matches
         self.cs_pin = cs_pin if cs_pin is not None else PinMap.CAN_CS
+        self.standby_pin = standby_pin
+        self.reset_pin = reset_pin
         self.spi_baudrate = spi_baudrate
         self.can_baudrate = can_baudrate
         if led is not None:
@@ -83,6 +90,12 @@ class CanManager:
         """
         Initialize CAN bus and SPI device, encapsulating private attribute access.
         """
+        # MCP25625 control lines, when the board's pin map declares them
+        if self.standby_pin is not None:
+            Pin(self.standby_pin, Pin.OUT, value=0)
+        if self.reset_pin is not None:
+            Pin(self.reset_pin, Pin.OUT, value=1)
+            time.sleep_ms(1)  # let the controller leave reset before the driver talks to it
         # Initialize SPI
         self.spi = SPI(
             1,

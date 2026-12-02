@@ -101,7 +101,13 @@ class ModuleManager:
             command=CommonCommand.GET_STATUS,
         )
 
-        self.can_manager = CanManager(can_id=self.can_id, debug=True, led=self.can_led)
+        # Only pin maps that declare the MCP25625 STBY/RESET lines (MAIN for now) get them driven.
+        can_control_pins = {}
+        for key, attr in (("standby_pin", "CAN_STANDBY"), ("reset_pin", "CAN_RESET")):
+            pin = getattr(self.pin_map, attr, None)
+            if pin is not None:
+                can_control_pins[key] = pin
+        self.can_manager = CanManager(can_id=self.can_id, debug=True, led=self.can_led, **can_control_pins)
         assert self.id is not None
         module_match = self.build_module_match(self.id)
         broadcast_match = self.build_module_match(ModuleMap.BROADCAST_ID)

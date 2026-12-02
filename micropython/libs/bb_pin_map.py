@@ -18,21 +18,33 @@ class PinMap:
     USER_LED = 25
 
 class MainModulePins(PinMap):
-    """Pin mapping for main module."""
+    """Pin mapping for main module (BB_RPI_shield_V1).
+
+    Checked against the Hardware repository netlist
+    (electronics/BB_RPI_shield_V1/production/netlist.ipc, RP2040 = U203, MCP25625 = U301).
+    """
     UART_TX = 0
     UART_RX = 1
     UART_RTS = 2
     UART_CTS = 3
-    RTC_I2C_SDA = 9
-    RTC_I2C_SCL = 10
+    # RTC (DS3231, U601). The board routes SCL to GPIO9 and SDA to GPIO10. These two pins do not
+    # belong to the same RP2040 hardware I2C block (GPIO9 = I2C0 SCL, GPIO10 = I2C1 SDA), so the RTC
+    # needs machine.SoftI2C(scl=Pin(RTC_I2C_SCL), sda=Pin(RTC_I2C_SDA)).
+    RTC_I2C_SDA = 10
+    RTC_I2C_SCL = 9
     USER_BTN = 11
-    CAN_LED = 28
-    USER_LED = 29
+    CAN_LED = 28    # D204
+    USER_LED = 27   # D203 (GPIO29 is not an LED on this board)
     SD_MISO = 4
     SD_CS = 5
     SD_SCLK = 6
     SD_MOSI = 7
-    SD_CD = 8
+    SD_CD = 12      # GPIO8 is CAN_MISO
+    # MCP25625 control lines (same GPIOs as the Adafruit Feather RP2040 CAN and BB_feeder_main_V1).
+    # STBY high puts the CAN transceiver in standby (no TX); RESET is active low. The board has a
+    # 10k pull-down on STBY and a 10k pull-up on RESET; CanManager also drives them when given.
+    CAN_STANDBY = 16
+    CAN_RESET = 18
 
 class NosepokePins(PinMap):
     """Pin mapping for nosepoke module."""
