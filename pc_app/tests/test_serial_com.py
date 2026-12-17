@@ -1,8 +1,6 @@
-"""Integration tests using MockArduino (real pty serial ports)."""
+"""Integration tests using MockDevice (real pty serial ports)."""
 
 import time
-
-import pytest
 
 from beatbox.comm.serial_com import BeatBoxCommunicator
 
@@ -15,25 +13,23 @@ for h in logger.handlers[:]:
         h.close()
 
 
-def test_serial_com_handshake(fake_arduino):
-    com = BeatBoxCommunicator(baud_rate=fake_arduino.baud_rate,
-                              serial_timeout=fake_arduino.serial_timeout)
+def test_serial_com_handshake_and_set(qtbot, fake_controller_device):
+    com = BeatBoxCommunicator(baud_rate=fake_controller_device.baud_rate,
+                              serial_timeout=fake_controller_device.serial_timeout)
+    received, errors = [], []
+    com.messageReceived.connect(received.append)
+    com.errorOccurred.connect(errors.append)
 
-    received = []
-    def handle_message(message):
-        received.append(message)
-        print(f'Pytest received message: {message}')
-
-    com.messageReceived.connect(handle_message)
-
-    com.connect_port(fake_arduino.slave_path)
-    time.sleep(1)
-    print('Ready for handshake')
+    com.connect_port(fake_controller_device.slave_path)
+    time.sleep(0.2)
     assert com.handshake(), 'Handshake failed'
 
-    # automatic connect and handshake if port supplied
-    # com.send_message('set', [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1])  # TODO: test
-    com.send_set_command([1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1], None)
-    time.sleep(2)  # Wait for the message to be received and acknowledged
+    com.send_set_payload([0x02, 0x01])
+
+    # The device got the word, and its 'done' came back through the reader thread
+    qtbot.waitUntil(lambda: any(m.command == 'done' for m in received), timeout=3000)
+    sets = [m for m in fake_controller_device.received if m.command == 'set']
+    assert sets and sets[-1].decode_payload() == [0x02, 0x01]
+    assert errors == []
 
     com.close()

@@ -187,8 +187,8 @@ class FeederModule(ModuleManager):
     on every change, so the host sees both the arrival and the removal edge.
     """
 
-    def __init__(self):
-        super().__init__(module_name="FEEDER")
+    def __init__(self, module_name="FEEDER"):
+        super().__init__(module_name=module_name)
         self.steps_per_revolution: int = 400
         self.step_hz: int = 4000
         self.max_reward_attempts: int = MAX_REWARD_ATTEMPTS
@@ -441,12 +441,12 @@ class FeederModule(ModuleManager):
         return self._take_pellet_edge("delivery")
 
 
-def main():
-    feeder = FeederModule()
+def main(role="FEEDER", instance=0):
+    feeder = FeederModule(module_name=role)
     asyncio.run(feeder.start_managers())
 
 
-# Deployed as :main.py the board runs this as __main__, so the module still
-# auto-starts; importing it (tests, REPL) no longer touches the hardware.
+# Boot goes through the generic main.py dispatcher; importing this module
+# (tests, REPL) must not touch the hardware.
 if __name__ == "__main__":
     main()

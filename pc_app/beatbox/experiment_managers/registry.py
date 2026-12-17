@@ -20,7 +20,7 @@ _STAGE_SEQUENCE: dict[str, str | None] = {
 }
 
 
-def transition_stage(current_stage: str, experiment_folder, communicator, main_window, subject_info):
+def transition_stage(current_stage: str, experiment_folder, hw, main_window, subject_info):
     """Create the next stage's manager, or return None if terminal.
 
     Returns (next_label, manager) or None.
@@ -32,6 +32,6 @@ def transition_stage(current_stage: str, experiment_folder, communicator, main_w
     if next_label is None:
         return None
 
-    manager = _STAGE_MANAGER_CLASSES[next_label](experiment_folder, communicator,
+    manager = _STAGE_MANAGER_CLASSES[next_label](experiment_folder, hw,
                                                  main_window=main_window, subject_info=subject_info)
     return next_label, manager

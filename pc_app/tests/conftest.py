@@ -7,11 +7,28 @@ import pytest
 
 from beatbox.experiment_managers.types import SubjectInfo
 
+PACKAGE_CONFIG = Path(__file__).parent.parent / 'beatbox' / 'config' / 'experiment.cfg'
+
+
+@pytest.fixture(autouse=True)
+def package_config_is_never_written():
+    """The tracked default experiment.cfg is read-only for the app.
+
+    Settings are saved in the experiment's own config/experiment.cfg; a test
+    that rewrites the package default has found a regression. The file is
+    restored so one failure does not cascade.
+    """
+    original = PACKAGE_CONFIG.read_bytes()
+    yield
+    if PACKAGE_CONFIG.read_bytes() != original:
+        PACKAGE_CONFIG.write_bytes(original)
+        pytest.fail(f'{PACKAGE_CONFIG} was modified by this test')
+
 
 @pytest.fixture
-def fake_arduino():
-    from tests.fake_arduino import MockArduino
-    device = MockArduino()
+def fake_controller_device():
+    from tests.fake_controller_device import MockDevice
+    device = MockDevice()
     yield device
     device.close()
 

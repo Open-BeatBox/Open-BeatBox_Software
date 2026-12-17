@@ -18,6 +18,8 @@ def _module_name(event):
 
 def render(event):
     name = event.name
+    if name == ev.BENCH:
+        return None
     module = _module_name(event)
     fields = event.fields
 
@@ -79,7 +81,9 @@ class CliFrontend:
         self.send_line("OK %s" % intent.name)
 
     def on_event(self, event):
-        self.send_line(render(event))
+        line = render(event)
+        if line is not None:
+            self.send_line(line)
 
 
 class V2Frontend:

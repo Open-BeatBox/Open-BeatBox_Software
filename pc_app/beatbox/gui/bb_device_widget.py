@@ -10,6 +10,7 @@ from qtpy.QtWidgets import (QWidget, QGroupBox, QHBoxLayout, QVBoxLayout, QFormL
                             QLabel, QStackedWidget, QFileDialog, QMessageBox, QProgressDialog)
 
 from beatbox.comm.serial_com import BeatBoxCommunicator, HandshakeWorker, get_platform_serial_ports
+from beatbox.comm.hw_box import BeatBoxMainHwModule
 from beatbox.experiment_managers.types import SubjectInfo
 from beatbox.experiment_managers.registry import _STAGE_MANAGER_CLASSES, transition_stage
 
@@ -18,9 +19,11 @@ from beatbox.gui.stage_panels import create_stage_panel
 from beatbox.gui.qt_utils import (labeled_spinbox, push_button, swap_button,
                                   selectable_label, safe_delete, add_form_fields, FieldSpec)
 from beatbox.gui.bb_logging import logger
+from beatbox.version import protocol_mismatch
 
-BAUD_RATE = 921600
-SERIAL_TIMEOUT = 20
+BAUD_RATE = 921600           # must match BAUD_RATE in micropython/modules/main_module/main_module.py
+SERIAL_TIMEOUT = 0.1         # s, per read; reads return as soon as bytes arrive
+HANDSHAKE_TIMEOUT = 10       # s, MAIN may still be booting when Connect is pressed
 
 
 class BBDeviceWidget(QWidget):
@@ -38,11 +41,8 @@ class BBDeviceWidget(QWidget):
     with_neopixels : bool
         Whether to show neopixel controls.
     experiment_folder : str
-        Path to the experiment folder.
-    n_trials : int
-        Number of trials.
-    inter_trial_interval : int
-        ITI in milliseconds.
+        Experiment folder: holds ``experiment.cfg`` and one session folder
+        (CSV files, copy of the config) per start.
     transition : bool
         Whether to auto-transition between stages.
     name : str
@@ -51,17 +51,20 @@ class BBDeviceWidget(QWidget):
         Optional description (e.g. 'Left rig, room 4B').
     communicator : BeatBoxCommunicator, optional
         Injectable for testing. If None, a real one is created.
+    protocol_version : int
+        ``2`` (pin words, ``set``) or ``3`` (module commands, ``mod``).
+        Selects the backends of this device's hardware modules.
     """
     connectionStatusChanged = Signal(bool)
+    connectionLost          = Signal(str)   # user-facing message, see _on_connection_lost
     portClaimed             = Signal()
     trialDataChanged        = Signal(dict)
     performanceChanged      = Signal(object)
     phaseChanged            = Signal(str)
 
     def __init__(self, stage='S1', subject_info=None, with_neopixels=False,
-                 experiment_folder='', n_trials=20, inter_trial_interval=10000,
-                 transition=False, name='', description='', pins_config_file='',
-                 communicator=None, parent=None):
+                 experiment_folder='', transition=False, name='', description='',
+                 communicator=None, protocol_version=2, parent=None):
         super().__init__(parent)
         self.name              = name or f'Device {id(self)}'
         self.description       = description
@@ -70,28 +73,42 @@ class BBDeviceWidget(QWidget):
         self.port              = ''
 
         # ── Communicator (injectable for tests) ───────────────────
-        self.communicator = communicator or  BeatBoxCommunicator(baud_rate=BAUD_RATE, serial_timeout=SERIAL_TIMEOUT)
+        self.communicator = communicator or  BeatBoxCommunicator(baud_rate=BAUD_RATE, serial_timeout=SERIAL_TIMEOUT,
+                                                              handshake_timeout=HANDSHAKE_TIMEOUT)
         self.communicator.connected.connect(self._on_connected)
         self.communicator.handshakeCompleted.connect(self._on_handshake)
         self.communicator.errorOccurred.connect(self._on_error)
+        self.communicator.connectionLost.connect(self._on_connection_lost)
+
+        # ── Hardware (one per device, outlives stage managers) ────
+        self.hw = BeatBoxMainHwModule(self.communicator, protocol_version=protocol_version, parent=self)
 
         # ── Experiment manager ────────────────────────────────────
         if stage not in _STAGE_MANAGER_CLASSES:
             raise ValueError(f'Unknown stage "{stage}"')
-        self._experiment_manager = _STAGE_MANAGER_CLASSES[stage](experiment_folder, self.communicator,
+        self._experiment_manager = _STAGE_MANAGER_CLASSES[stage](experiment_folder, self.hw,
                                                                  main_window=self, subject_info=subject_info)
 
         # ── Panels ────────────────────────────────────────────────
-        self._hw_panel    = HardwarePanel(self._experiment_manager, with_neopixels=with_neopixels)
+        self._hw_panel    = HardwarePanel(self.hw, with_neopixels=with_neopixels)
+        self.hw.sensorsChanged.connect(self._hw_panel.paint_sensors)
+        self.hw.outputsChanged.connect(self._hw_panel.paint_actuators)
         self._stage_stack = QStackedWidget()
 
         # ── State ─────────────────────────────────────────────────
         self._serial_connected = False
         self._folder_selected  = bool(experiment_folder)
+        self._experiment_running = False
 
         # ── Handshake thread ──────────────────────────────────────
+        # Wired once here: connect_serial() runs again after a lost connection,
+        # and wiring there would start one extra handshake per reconnect.
         self._handshake_q_thread = QThread(self)  # stop life with the widget
         self._handshake_worker   = HandshakeWorker(self.communicator)
+        self._handshake_worker.moveToThread(self._handshake_q_thread)
+        self._handshake_q_thread.started.connect(self._handshake_worker.run)
+        self._handshake_worker.finished.connect(self._on_handshake_done)
+        self._handshake_worker.finished.connect(self._handshake_q_thread.quit)
         self._connect_progress   = None
 
         self._build_ui()
@@ -110,8 +127,8 @@ class BBDeviceWidget(QWidget):
         self._disconnect_manager_signals()
         old = self._experiment_manager
         self._experiment_manager = manager
-        self._hw_panel.set_manager(manager)
         if old is not None:
+            old.detach()          # stop reacting to the (shared) device before deletion
             old.deleteLater()
 
     @property
@@ -225,9 +242,6 @@ class BBDeviceWidget(QWidget):
         """
         mgr = self.experiment_manager
 
-        # Internal routing
-        mgr.sensorsStateChanged.connect(self._hw_panel.paint_sensors)
-        mgr.actuatorsStateChanged.connect(self._hw_panel.paint_actuators)
         mgr.pelletDeliveryAlert.connect(self._hw_panel.show_pellet_alert)
 
         self._hw_panel.manualSetRequested.connect(mgr.request_manual_action_by_pins_and_rgb)
@@ -246,8 +260,6 @@ class BBDeviceWidget(QWidget):
         """Disconnect current manager before swapping."""
         mgr = self.experiment_manager
         pairs = [
-            (mgr.sensorsStateChanged,   self._hw_panel.paint_sensors),
-            (mgr.actuatorsStateChanged, self._hw_panel.paint_actuators),
             (mgr.pelletDeliveryAlert,   self._hw_panel.show_pellet_alert),
             (mgr.stageEnded,            self.handle_stage_end),
             (mgr.phaseChanged,          self._update_phase_label),
@@ -292,16 +304,8 @@ class BBDeviceWidget(QWidget):
         self.communicator.connect_port(port_name)
         self.port = port_name
 
-        # offload the handshake to a worker thread
-        self._handshake_worker.moveToThread(self._handshake_q_thread)
-        self._handshake_q_thread.started.connect(self._handshake_worker.run)
-        self._handshake_worker.finished.connect(self._on_handshake_done)
-        self._handshake_worker.finished.connect(self._handshake_q_thread.quit)
+        # offload the handshake to a worker thread (wired in __init__)
         self._handshake_q_thread.start()
-
-        # Initiate handshake
-        # self._handshake_q_thread.start()
-
 
     def _create_connection_progress(self) -> QProgressDialog:
         dlg = QProgressDialog('Connecting to BeatBox device…', None,
@@ -336,20 +340,68 @@ class BBDeviceWidget(QWidget):
     def _on_error(self, msg):
         logger.error(f'[{self.name}] {msg}')
 
+    @Slot(str)
+    def _on_connection_lost(self, reason: str):
+        """The link to MAIN went down: stop, show it, allow reconnecting."""
+        if not self._serial_connected:
+            return
+        self._serial_connected = False
+        was_running = self._experiment_running
+        if was_running:
+            # In the session's event CSV, so a truncated session is never
+            # mistaken for one that ended normally ('Experiment ended.' follows).
+            self.experiment_manager.log(logging.ERROR,
+                                        f'Serial connection lost: {reason}. Experiment stopped.')
+            self.stop_experiment()  # outputs it sends are dropped by the communicator
+        self._update_experiment_state_btn()
+        self.connect_button.setEnabled(True)
+        self.connectionStatusChanged.emit(False)
+        self.portClaimed.emit()  # the port is free again: let the app refresh port lists
+        message = (f'[{self.name}] Serial connection lost on "{self.port}": {reason}.\n'
+                   + ('The experiment was stopped.\n' if was_running else '')
+                   + 'Check the USB cable and the MAIN board power, then press Connect.')
+        logger.error(message)
+        self.connectionLost.emit(message)
+
     # ─── Experiment lifecycle ─────────────────────────────────────
 
     def select_experiment_folder(self):
         folder = QFileDialog.getExistingDirectory(self, 'Select Experiment Folder')
         if folder:
-            self.experiment_manager.set_experiment_folder(folder)
-            self._folder_selected = True
-            self._update_experiment_state_btn()
+            self.set_experiment_folder(folder)
+
+    def set_experiment_folder(self, folder: str):
+        """Use experiment *folder*: its experiment.cfg, and one session folder per start."""
+        self.experiment_manager.set_experiment_folder(folder)  # loads <folder>/experiment.cfg
+        self._sync_config_spinboxes()
+        self._folder_selected = True
+        self._update_experiment_state_btn()
+
+    def _sync_config_spinboxes(self):
+        """Show the loaded config without writing it back (signals blocked)."""
+        for spinbox, value in ((self.n_trials_spinbox, self.experiment_manager.config.n_trials),
+                               (self.inter_trial_spinbox, self.experiment_manager.config.inter_trial_interval)):
+            spinbox.blockSignals(True)
+            spinbox.setValue(value)
+            spinbox.blockSignals(False)
 
     def start_experiment(self):
+        self._experiment_running = True
         self.experiment_manager.start_experiment()
+        # In the session CSV: it bounds how late MAIN's events can reach the app.
+        latency = self.communicator.latency_timer_ms
+        self.experiment_manager.log(
+            logging.INFO, f'FTDI latency timer: {latency} ms' if latency is not None
+            else 'FTDI latency timer: unknown (not set: only supported on Linux with an FTDI port; driver setting applies)')
+        # What produced this session: app and MAIN versions (MAIN's from its handshake).
+        self.experiment_manager.log(logging.INFO, self.communicator.versions_text())
+        warning = protocol_mismatch(self.communicator.main_version.get('proto'))
+        if warning:
+            self.experiment_manager.log(logging.WARNING, warning)
         swap_button(self.experiment_state_btn, 'Stop Experiment', self.start_experiment, self.stop_experiment)
 
     def stop_experiment(self):
+        self._experiment_running = False
         self.experiment_manager.end_experiment()
         swap_button(self.experiment_state_btn, 'Start Experiment', self.stop_experiment, self.start_experiment)
         self._update_experiment_state_btn()
@@ -360,7 +412,8 @@ class BBDeviceWidget(QWidget):
         if not self.enable_transitions:
             return
 
-        result = transition_stage(current_stage, self.experiment_manager.experiment_folder, self.communicator,
+        session = self.experiment_manager.session_folder  # the chain stays in one session
+        result = transition_stage(current_stage, self.experiment_manager.experiment_folder, self.hw,
                                   main_window=self, subject_info=self.subject_info)
         if result is None:  # terminal stage: stop
             QMessageBox.information(self, f'Stage {current_stage} complete', 'Experiment complete.')
@@ -378,11 +431,10 @@ class BBDeviceWidget(QWidget):
         self._hw_panel.clear_pellet_alert()
 
         # Sync base spinboxes
-        self.n_trials_spinbox.setValue(self.experiment_manager.config.n_trials)
-        self.inter_trial_spinbox.setValue(self.experiment_manager.config.inter_trial_interval)
+        self._sync_config_spinboxes()
 
         self.experiment_manager.link_widgets()
-        self.experiment_manager.start_experiment()
+        self.experiment_manager.start_experiment(session_folder=session)
 
     def _update_experiment_state_btn(self):
         self.experiment_state_btn.setEnabled(self._serial_connected and self._folder_selected)

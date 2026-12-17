@@ -8,9 +8,10 @@ and the `BeatBoxExperimentManagerS1` and `BeatBoxExperimentManagerS2` classes, w
 
 These classes handle everything related to the experiment management, such as starting trials,
 retrieving pellets, and managing the experiment configuration.
-The front-end GUI implemented in arduino_control_app will interact with these classes
-using signals and slots to start trials, retrieve pellets, and update the experiment state.
-The communication with the BeatBox hardware is handled by the `BeatBoxCommunicator` class.
+The GUI interacts with these classes using signals and slots to start trials,
+retrieve pellets, and update the experiment state.
+Managers never talk to the wire: they express intents on the device's
+:class:`~beatbox.comm.hw_box.BeatBoxMainHwModule` (``self.hw``), which handles communication.
 """
 
 # TODO: improvement:
@@ -19,28 +20,42 @@ from __future__ import annotations
 
 import warnings
 import logging
+import re
+import stat
 from abc import ABCMeta
+import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import List, final, Optional
 
-from configobj import ConfigObj
+from configobj import ConfigObj, flatten_errors
 from configobj.validate import Validator
 
 from qtpy import QtCore, QtWidgets
-from qtpy.QtCore import QTimer
 
-from beatbox.comm.serial_com import BeatBoxCommunicator, SetPayloadOutputBus
-from beatbox.comm.pin_config import PinConfig, load_pin_config
+from beatbox.comm.edges import Edge
+from beatbox.comm.hw_box import BeatBoxMainHwModule
 from beatbox.config.validators import list_w_choice
 from beatbox.experiment_managers.logging import EventCSVLogger, TrialCSVLogger
-from beatbox.experiment_managers.types import ANY_PIN, SubjectInfo, Edge, Phase
+from beatbox.experiment_managers.types import ANY_PIN, SubjectInfo, Phase
+
+
+PACKAGE_CONFIG = Path(__file__).parent.parent / 'config' / 'experiment.cfg'
 
 
 class SConfig:
+    """One stage's settings, read from an ``experiment.cfg``.
+
+    Until an experiment folder is chosen the package default is read and never
+    written: changes stay in memory. :meth:`use_experiment_folder` then
+    switches to ``<experiment>/experiment.cfg`` (created from the package
+    default if missing), which is where changes are saved.
+    """
     s_level: str = 'S0'
 
-    def __init__(self, folder=Path(__file__).parent.parent):
-        self.folder = folder
+    def __init__(self, folder: str | Path | None = None):
+        # Experiment folder, holding experiment.cfg; None = package default (read-only).
+        self.folder = Path(folder) if folder else None
         self.attributes: List[str] = self._collect_attributes()
         self._config: Optional[ConfigObj] = None
         self.validator = Validator(functions={'list_w_choice': list_w_choice})
@@ -75,15 +90,26 @@ class SConfig:
     def _validate(self):
         results = self._config.validate(self.validator, preserve_errors=True, copy=True)
         if results is not True:
-            errors = {key: value for key, value in results.items() if value is not True}
-            raise ValueError(f'Config validation failed. {errors}')
+            # flatten_errors: (sections, key, False = missing without default | the error)
+            problems = []
+            for sections, key, error in flatten_errors(self._config, results):
+                where = f"[{']['.join(sections)}] " if sections else ''
+                problems.append(f'{where}{key}: ' + ('missing' if error is False else str(error)))
+            raise ValueError(f'Config validation failed in {self.cfg_path}: ' + '; '.join(problems))
 
     @property
     def cfg_path(self) -> Path:
-        cfg_path = Path(self.folder) / 'config' / 'experiment.cfg'
-        if cfg_path.exists():
-            return cfg_path
-        return Path(__file__).parent.parent / 'config' / 'experiment.cfg'
+        if self.folder is None:
+            return PACKAGE_CONFIG
+        return self.folder / 'experiment.cfg'
+
+    def use_experiment_folder(self, experiment_folder: str | Path):
+        """Read (and from now on save) the experiment's config, creating it if needed."""
+        self.folder = Path(experiment_folder).expanduser().resolve()
+        if not self.cfg_path.exists():
+            self.cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(PACKAGE_CONFIG, self.cfg_path)
+        self.load()
 
     @property
     def _spec_path(self) -> Path:
@@ -91,6 +117,11 @@ class SConfig:
         return Path(__file__).parent.parent / 'config' / 'config_specs' / f'{self.s_level}.config.spec'
 
     def write(self):
+        """Save to the experiment's config. Never writes the package default."""
+        if self.folder is None:
+            logging.getLogger(__name__).debug(
+                'No experiment folder yet: config change kept in memory, not saved.')
+            return
         self._config.write()
 
     def set(self, attribute, value):
@@ -103,20 +134,19 @@ class SConfig:
         setattr(self, attribute, value)
 
     def as_string(self) -> str:
-        """
-        Return the relevant stage config as a string, suitable for logging.
-        Only includes the section matching self.s_level.
+        """The values this stage actually uses, and the file they come from.
+
+        Written to the session's event CSV at start, so every session records
+        its parameters, including those taken from the file's global section
+        (S1 has no section of its own).
         """
         if self._config is None:
             return "[SConfig] Config not loaded."
-        section = self.s_level
-        if section in self._config and isinstance(self._config[section], dict):
-            lines = [f"[{section}]"]
-            for k, v in self._config[section].items():
-                lines.append(f"{k} = {v}")
-            return "\n".join(lines)
-        else:
-            return f"[{section}] section not found in config."
+        lines = [f"[{self.s_level}] from {self.cfg_path}"
+                 + ("" if self.folder else " (package default, no experiment folder)")]
+        for attr in self.attributes:
+            lines.append(f"{attr} = {getattr(self, attr, '<not set>')!r}")
+        return "\n".join(lines)
 
 
 # DecisionFn2 = Callable[[], Any]   # returns a key for the dict
@@ -147,9 +177,6 @@ class BaseExperimentManager(QtCore.QObject, metaclass=QABCMeta):
 
     # shared signals
     pelletRetrieved = QtCore.Signal()  # GUI may connect
-    sensorsStateChanged = QtCore.Signal(list)  # low-byte, LSB-first list[bool]
-    actuatorsStateChanged = QtCore.Signal(list)  # hi/lo bytes
-    setPayloadReady = QtCore.Signal(list, bool)  # final 2-byte mask and flush flag
     trialStarted = QtCore.Signal(int)
     nextTrialRequested = QtCore.Signal()
 
@@ -158,25 +185,29 @@ class BaseExperimentManager(QtCore.QObject, metaclass=QABCMeta):
     stageChanged = QtCore.Signal(str)  # Emitted with the new stage name
     pelletDeliveryAlert = QtCore.Signal(int)  # Emitted with the number of tries for pellet delivery
 
-    def __init__(self, experiment_folder: str | Path, communicator: BeatBoxCommunicator,
+    def __init__(self, experiment_folder: str | Path, hw: BeatBoxMainHwModule,
                  main_window: QtWidgets.QMainWindow = None,
-                 actuator_pins_cfg: PinConfig = None,
                  auto_start: bool = False, subject_info: SubjectInfo = None) -> None:
+        """
+        Parameters
+        ----------
+        experiment_folder : str or Path
+            Holds ``experiment.cfg`` and one folder per session (created at
+            each start). May be empty until the user picks one.
+        hw : BeatBoxMainHwModule
+            The device. It outlives the manager (one per connection, shared
+            across stage transitions); call :meth:`detach` before dropping a
+            manager.
+        """
         QtCore.QObject.__init__(self)
-        self.communicator = communicator
-        self.communicator.stateValueReceived.connect(self._on_state_value)
-        if actuator_pins_cfg is None:
-            actuator_pins_cfg = load_pin_config('actuators')
-        self.actuator_pins_cfg = actuator_pins_cfg
-        self.sensors_pins_config = load_pin_config('sensors')
-
-        self._out_word = self.actuator_pins_cfg.default_word()
+        self.hw = hw
+        self.hw.sensorWordDecoded.connect(self._on_sensor_word)
+        self.hw.pinChanged.connect(self._on_pin_changed)
 
         self.main_window = main_window
         self.experiment_folder = experiment_folder
+        self.session_folder = None  # created by start_experiment()
         self.subject_info = subject_info
-        self._last_state_value = 0
-        self.reward_duration = 150  # time reward pin stays high in ms  # TODO: parametrize
         self.trial_no = 0
         self.waiting_for_pellet_delivery = False
         self.pellet_delivered = False
@@ -193,12 +224,6 @@ class BaseExperimentManager(QtCore.QObject, metaclass=QABCMeta):
 
         if experiment_folder:
             self.set_experiment_folder(experiment_folder)
-        # Use the bus to aggregate payloads within a small time window (merge_ms) and send them to the hardware.
-        self.bus = SetPayloadOutputBus(merge_ms=5, parent=self)
-        self.setPayloadReady.connect(self.bus.post)
-        self.bus.sendMessage.connect(self.communicator.send_set_payload)
-
-        self.emit_payload_ready(self.actuator_pins_cfg.default_mask(), flush=True)  # Enforce default state
 
         # Phase management
         self._current_phase = None
@@ -208,21 +233,66 @@ class BaseExperimentManager(QtCore.QObject, metaclass=QABCMeta):
         if auto_start:
             self.__post_init_phases()  # Start the state machine (manages the event sequence)
 
-    def handshake_completed(self):
-        # Set output to know state after handshake
-        self.emit_payload_ready(self.actuator_pins_cfg.default_mask(), flush=True)
+    def detach(self):
+        """Stop listening to the device. Call before replacing this manager."""
+        if self._timer.isActive():
+            self._timer.stop()
+        for sig, slot in ((self.hw.sensorWordDecoded, self._on_sensor_word),
+                          (self.hw.pinChanged, self._on_pin_changed)):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        self._close_session_files()
 
-    def start_experiment(self):
+    def handshake_completed(self):
+        # Set outputs to a known state after handshake
+        self.hw.apply_defaults(flush=True)
+
+    def start_experiment(self, session_folder: str | Path | None = None):
+        """Start in a new session folder, or in *session_folder* (next stage of a chain)."""
+        self._open_session(session_folder)
         self.log_subject_info()
         self.start_state_machine()
+
+    def _open_session(self, session_folder=None):
+        """Session folder with a read-only copy of the config, and the CSV files in it."""
+        if not self.experiment_folder:
+            return  # no folder chosen (tests): nothing written
+        if session_folder is None:
+            session_folder = self._new_session_folder()
+            copy = session_folder / 'experiment.cfg'
+            shutil.copyfile(self.config.cfg_path, copy)
+            copy.chmod(stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+        self.session_folder = Path(session_folder)
+        self._setup_file_logging(with_light_logger=self.config.s_level != 'S1')
+
+    def _new_session_folder(self) -> Path:
+        """<experiment>/<date>_<time>_<animal>_<box>, suffixed if it already exists."""
+        info = self.subject_info
+        parts = [datetime.now().strftime('%Y-%m-%d_%H-%M-%S')]
+        if info is not None:
+            parts += [re.sub(r'[^A-Za-z0-9-]+', '-', str(p)).strip('-')
+                      for p in (info.subject_id, info.box) if str(p).strip()]
+        base = Path(self.experiment_folder) / '_'.join(parts)
+        folder, n = base, 2
+        while folder.exists():
+            folder, n = base.with_name(f'{base.name}_{n}'), n + 1
+        folder.mkdir(parents=True)
+        return folder
 
     def end_experiment(self):
         if self._timer.isActive():
             self._timer.stop()  # No need to reset counter as timer.start(timeout_ms) will do it
         self._phase_iti()  # reset to a known state
         self.log(logging.INFO, 'Experiment ended.')
-        if hasattr(self, 'logger') and isinstance(self.logger, EventCSVLogger):
-            self.logger.close()
+        self._close_session_files()
+
+    def _close_session_files(self):
+        for name in ('csv_logger', 'light_logger'):
+            if getattr(self, name, None) is not None:
+                getattr(self, name).close()
+                setattr(self, name, None)
 
     def _setup_logging(self):
         self.logger = logging.getLogger(f'ExperimentManagerS{self.stage_number}')
@@ -231,14 +301,14 @@ class BaseExperimentManager(QtCore.QObject, metaclass=QABCMeta):
 
     def _setup_file_logging(self, with_light_logger: bool = True):
         self.csv_logger = EventCSVLogger(
-            experiment_folder=self.experiment_folder,
+            experiment_folder=self.session_folder,
             stage_number=self.stage_number,
-            sensor_pin_names=self.sensors_pins_config.pin_names,
+            sensor_pin_names=self.hw.sensor_cfg.pin_names,
             subject_info=self.subject_info
         )
         if with_light_logger:
             self.light_logger = TrialCSVLogger(
-                experiment_folder=self.experiment_folder,
+                experiment_folder=self.session_folder,
                 stage_number=self.stage_number,
                 subject_info=self.subject_info
             )
@@ -331,113 +401,33 @@ class BaseExperimentManager(QtCore.QObject, metaclass=QABCMeta):
         raise NotImplementedError(
             f'{self.__class__.__name__} must implement _emit_trial_data')
 
-    def emit_payload_ready(self, payload: list[int], flush: bool = False):
-        """
-        Emit the setPayloadReady signal with the given payload and flush flag.
-        This method is used to send the payload to the BeatBox hardware.
-        """
-        self.setPayloadReady.emit(payload, flush)
-
-    @QtCore.Slot(str, bool)
-    def request_manual_action(self, name: str, on: bool):
-        """
-        GUI asks to toggle an output. The manager decides whether that
-        is allowed right now and builds the mask.
-        """
-        self.set_outputs(on=[name], flush=False) if on else self.set_outputs(off=[name], flush=False)
-
     def request_manual_action_by_pins_and_rgb(self, checked_pins: list[bool], rgb_values: tuple[int, int, int]):
         """
-        GUI asks to toggle multiple outputs with RGB colors.
-        The manager builds the mask and emits it.
+        GUI asks to set every output at once (manual panel).
+        The manager may veto this in future (e.g. during a trial); for now it
+        forwards to the device, which also lowers the reward line after a pulse.
         """
-        bitmask = sum(2**i for i, checked in enumerate(checked_pins) if checked)
+        self.hw.apply_manual(checked_pins, rgb_values)
 
-        payload = [bitmask >> 8, bitmask & 0xff]
-
-        if rgb_values is not None:
-            payload.extend(rgb_values)
-        self.emit_payload_ready(payload)
-
-        # Reward auto-off: if reward pin was set, schedule clearing it
-        reward_idx = self.actuator_pins_cfg.bit_idx('reward')
-        if checked_pins[reward_idx]:
-            QTimer.singleShot(self.reward_duration, self._auto_clear_reward)
-
-    def set_outputs(self, on: List[str] = (), off: List[str] = (), flatten: bool = False, flush: bool = False,
-                    default: bool = False) -> None:
-        """
-        Set the outputs specified in `on` to high and those in `off` to low.
-        If `flatten` is True, all other outputs are set to low.
-        If `default` is True, all other outputs are set to their default value defined in config file.
-        If `default` and `flatten` both are True, then `default` is ignored.
-
-        Parameters
-        ----------
-        on : List[str]
-            List of output names to set high.
-        off : List[str]
-            List of output names to set low.
-        flatten : bool
-            If True, all outputs not in `on` are set to low.
-        flush : bool
-            If True, the payload is sent immediately to the hardware.
-        default : bool
-            If True, the default pin configuration is taken as basis.
-        """
-        word = 0 if flatten else self.actuator_pins_cfg.default_word() if default else self._out_word
-        to_bit_idx = self.actuator_pins_cfg.bit_idx
-        for name in on:
-            word |= (1 << to_bit_idx(name))
-        for name in off:
-            word &= ~(1 << to_bit_idx(name))
-
-        self._out_word = word
-        self.emit_payload_ready(self.actuator_pins_cfg.mask_from_word(word), flush)
+    # ##################################  DEVICE INTENTS  ##################################
 
     def _deliver_reward(self):
-        self.set_outputs(on=['reward'], flatten=False, flush=False)
-        QtCore.QTimer.singleShot(self.reward_duration, self._stop_reward_delivery)
-
-    def _stop_reward_delivery(self):
-        self.set_outputs(flatten=True, flush=True)
-
-    def _auto_clear_reward(self):
-        """Turn off reward after a manual GUI toggle. Unlike _stop_reward_delivery,
-        this only clears the reward pin — other outputs stay as they are."""
-        self.set_outputs(off=['reward'], flatten=False, flush=True)
-
-    def turn_off_screens(self):
-        self.set_outputs(flatten=True, flush=False)
+        """Pulse the dispenser, then switch every output off (legacy end-of-reward behaviour)."""
+        self.hw.reward.pulse(flatten_after=True)
 
     # ##################################  INPUT HANDLERS  ##################################
 
-    @QtCore.Slot(int)
-    def _on_state_value(self, state_word: int):
-        state_value = state_word & 0xFF
-        self._last_state_value = state_value  # Store for logging
-        sensor_bits = self._get_sensor_bits_from_state_value(state_value)
-        self.sensorsStateChanged.emit(sensor_bits)
-        # self.log(logging.INFO, f'State value: {state_value:#04x} ({state_value:03d}); state bits, {", ".join(str(bit) for bit in sensor_bits)}', state_bits=sensor_bits)
-        changed_pins = {pin_name: bool(pin_on) for pin_name, pin_on in
-                        zip(self.sensors_pins_config.pin_names, sensor_bits)
-                        if bool(pin_on) != self.sensors_pins_config._current_states[pin_name]}
+    def _on_sensor_word(self, sensor_bits: list, changed_pins: dict):
+        """One row per incoming state word, before any pin is dispatched."""
         self.log(logging.DEBUG, f'Changed pins: {changed_pins}', state_bits=sensor_bits)
-        for pin_name, bit_state in changed_pins.items():
-            self._handle_input_pin_changed(pin_name, bit_state)
 
-    def _get_sensor_bits_from_state_value(self, state_value: int) -> list[int]:
-        sensor_bits = [(state_value >> i) & 0x01 for i in range(len(self.sensors_pins_config.pin_names))]
-        return sensor_bits
-
-    def _handle_input_pin_changed(self, pin_name: str, bit: bool):
+    def _on_pin_changed(self, pin_name: str, edge: Edge):
         """
-        Handle a change in the state of an input pin.
-        This method updates the current state of the pin and dispatches a changed pin event.
-        The user should override _dispatch_changed_pin to handle specific pin changes.
+        Route one sensor edge through the current phase.
+        The device (``self.hw``) tracks levels and computes the edge; the manager
+        only decides whether this phase cares. Subclasses override
+        ``_dispatch_changed_pin`` to handle specific pins.
         """
-        prev_state = self.sensors_pins_config._current_states[pin_name]
-        self.sensors_pins_config._current_states[pin_name] = bit
         if self._current_phase is None:  # Before program start
             return
 
@@ -447,23 +437,11 @@ class BaseExperimentManager(QtCore.QObject, metaclass=QABCMeta):
         elif relevant_pins is ANY_PIN:
             self._dispatch_changed_pin(pin_name, Edge.BOTH)
             self._advance()
-            return
-        elif pin_name not in relevant_pins.keys():  # some but not this one
-            return
-        else:  # a monitored pin
-            edge = Edge.RISING if bit and not prev_state else Edge.FALLING if not bit and prev_state else None
-            if edge is None:  # TODO: check when this happens
-                raise ValueError("Input change triggered with same pin state")
-                self._dispatch_changed_pin(pin_name, None)
-            else:
-                expected_edge = relevant_pins[pin_name]
-                # if expected edge can be both we don't need edge direction
-                if expected_edge in (edge, Edge.BOTH):
-                    self._dispatch_changed_pin(pin_name, edge)
-                    self._advance()
-                    return
-                else:
-                    return
+        elif pin_name in relevant_pins:  # a monitored pin
+            expected_edge = relevant_pins[pin_name]
+            if expected_edge in (edge, Edge.BOTH):  # BOTH = direction doesn't matter
+                self._dispatch_changed_pin(pin_name, edge)
+                self._advance()
 
     def set_experiment_folder(self, experiment_folder):
         """
@@ -473,7 +451,25 @@ class BaseExperimentManager(QtCore.QObject, metaclass=QABCMeta):
 
         self.experiment_folder = experiment_folder
         Path(experiment_folder).mkdir(parents=True, exist_ok=True)
-        Path(experiment_folder).joinpath('../config').mkdir(parents=True, exist_ok=True)
+        self._load_config()
+
+    def _load_config(self):
+        """Load ``self.config`` from the experiment's config, or the package default.
+
+        With an experiment folder, the config is ``<folder>/experiment.cfg``
+        (created from the package default the first time). Without one, the
+        package default is read but never written.
+        """
+        if self.config.s_level == SConfig.s_level:
+            return  # called from BaseExperimentManager.__init__: the stage config does not exist yet
+        if self.experiment_folder:
+            self.config.use_experiment_folder(self.experiment_folder)
+        else:
+            self.config.load()
+        self._on_config_loaded()
+
+    def _on_config_loaded(self):
+        """Hook: rebuild state derived from the config (e.g. history sizes)."""
 
     # ############################ TEMPLATE METHODS ############################
     def _dispatch_changed_pin(self, pin_name: str, edge: Edge):

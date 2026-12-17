@@ -15,7 +15,10 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "libs"))
 
+import bb_profile  # noqa: E402
 import bb_ticks  # noqa: E402
+import serial_manager  # noqa: E402
+from bb_profile import PROF, SER_RX_CB  # noqa: E402
 from serial_manager import SerialManager  # noqa: E402
 
 
@@ -67,7 +70,8 @@ def test_send_message_queues_bytes_untouched_and_encodes_everything_else():
     manager.send_message("a:string")
     manager.send_message(42)
 
-    assert manager.tx_queue == [b"already:bytes", b"a:string", b"42"]
+    # each entry is (message, enqueue tick) for the ser_tx_wait probe
+    assert [m for m, _ in manager.tx_queue] == [b"already:bytes", b"a:string", b"42"]
 
 
 def test_write_terminates_messages_with_crlf():
@@ -206,21 +210,46 @@ def test_handler_updates_last_activity_only_on_incoming_data():
     assert bb_ticks.ticks_diff(manager.last_activity, before) > 0
 
 
-@pytest.mark.parametrize("step_us, expected_status", [
-    (45_000, "ERROR"),       # one pass takes 45ms > 40ms budget
-    (2_000_000, "STARTED"),  # more than 1s without rx: back to idle status
-])
-def test_handler_reports_slow_processing_and_resets_when_idle(
-        monkeypatch, step_us, expected_status):
+def _fake_clock(monkeypatch):
+    # serial_manager and bb_profile bind ticks_us at import, so patch both
     clock = {"now": 0}
 
     def fake_ticks_us():
-        clock["now"] += step_us
         return clock["now"]
 
-    monkeypatch.setattr(bb_ticks, "ticks_us", fake_ticks_us)
+    monkeypatch.setattr(serial_manager, "ticks_us", fake_ticks_us)
+    monkeypatch.setattr(bb_profile, "ticks_us", fake_ticks_us)
+    return clock
 
-    manager = SerialManager(serial=FakeSerial())
+
+def _slow_callback(clock):
+    def callback(line):
+        clock["now"] += PROF.thresh[SER_RX_CB] + 1
+    return callback
+
+
+def test_handler_reports_slow_callback(monkeypatch):
+    clock = _fake_clock(monkeypatch)
+    manager = SerialManager(serial=FakeSerial([b"cmd\n"]))
+    manager.register_rx_callback(_slow_callback(clock))
+
     run_handler(manager, timeout=0.05)
 
-    assert manager.status == expected_status
+    assert manager.status == "ERROR"
+
+
+def test_handler_status_returns_to_started_after_idle(monkeypatch):
+    clock = _fake_clock(monkeypatch)
+    serial = FakeSerial([b"cmd\n"])
+    manager = SerialManager(serial=serial)
+    manager.register_rx_callback(_slow_callback(clock))
+
+    def idle_any():
+        if not serial.chunks:
+            clock["now"] += 2_000_000      # > 1 s without RX
+        return len(serial.chunks)
+
+    serial.any = idle_any
+    run_handler(manager, timeout=0.05)
+
+    assert manager.status == "STARTED"

@@ -59,7 +59,12 @@ Payload is 0..8 bytes. RTR is not used.
 | SCREEN_RIGHT      | 0x5 |
 | LIGHTING          | 0x6 |
 | IR_BARRIER        | 0x7 |
+| BENCH (requests from MAIN, bench mode only) | 0xE |
 | BROADCAST target  | 0xF |
+
+Bench mode (`doc/bench_design.md` §4): MAIN sends bench requests with
+`MODULE=0xE`; each node replies with its own module ID, `TYPE=11`, `CMD=11`.
+`RESPONSE_MODULE` command 3 is therefore reserved on every module.
 
 No response may use `MODULE=0xF`.
 
@@ -220,6 +225,26 @@ Screen side is encoded by module ID, so payload has no side field.
 | 11   | 00  | DISPLAY_PATTERN_ACK | Response  | P3           | `pattern_id:uint8` |
 | 11   | 01  | TOUCH_EVENT         | Response  | P2           | `touch:uint8` (`1` touched) |
 
+`pattern_id` is a `beatbox_protocol.screen_patterns.ScreenPattern` code, the same
+4-bit value the app sets on the screen's V2 pattern pins (MAIN forwards it
+unchanged). The screen firmware keeps its own copy of this table
+(`modules/screenmodule.py`) instead of importing it, to save RAM; the two must
+stay identical (ROADMAP 3.3):
+
+| `pattern_id` | Name         | Drawing |
+|--------------|--------------|---------|
+| `0x0`        | `FULL_BLACK` | black screen |
+| `0x1`        | `BLINK`      | white then black, alternating every 200 ms |
+| `0x2`        | `H_LINES`    | white horizontal lines on black |
+| `0x4`        | `V_LINES`    | white vertical lines on black |
+| `0x6`        | `GRID`       | horizontal + vertical lines |
+| `0x8`        | `DIAG_TRBL`  | diagonal stripes, top-right to bottom-left |
+| `0x9`        | `DIAG_TLBR`  | diagonal stripes, top-left to bottom-right |
+| `0xF`        | `FULL_WHITE` | white screen |
+
+Any other value is logged and ignored: the screen keeps its current image and
+sends no `DISPLAY_PATTERN_ACK`.
+
 ### 4.4 Lighting (`MODULE=0x6`)
 
 | TYPE | CMD | Name           | Direction | Default PRIO | Payload |
@@ -235,9 +260,16 @@ Screen side is encoded by module ID, so payload has no side field.
 
 | TYPE | CMD | Name               | Direction | Default PRIO | Payload |
 |------|-----|--------------------|-----------|--------------|---------|
-| 10   | 00  | GET_BARRIER_STATUS | Request   | P3           | none |
-| 11   | 00  | BARRIER_STATUS     | Response  | P3           | `barrier:uint8` (`0` clear, `1` blocked) |
-| 11   | 01  | BARRIER_EVENT      | Response  | P2           | `barrier:uint8` (`1` on edge event) |
+| 10   | 00  | GET_BARRIER_STATUS | Request   | P3           | none (also accepted on the broadcast ID) |
+| 11   | 00  | BARRIER_STATUS     | Response  | P3           | `mask:uint8, last_line:uint8`: bit *n* of `mask` set = line *n* broken; `last_line` = last line that changed, `0xFF` if none |
+| 11   | 01  | BARRIER_EVENT      | Response  | P2           | `line:uint8, state:uint8` (`1` broken, `0` clear) |
+
+Events are sent for both edges, in time order, by a task running every
+10 ms. A line changes at most once every 10 ms (debounce); each pass also
+resends the pin's level if it differs from the last state sent, so a break
+shorter than 10 ms gives a break, then a clear 10–20 ms later. One line is configured
+today (`IR_BARRIER_LINES` in `libs/bb_pin_map.py`). MAIN maps line 0 to the
+V2 input `tunnel_1`, line 1 to `tunnel_2`.
 
 ## 5) Arbitration behavior
 

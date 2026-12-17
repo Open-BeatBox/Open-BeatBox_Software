@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "echo_rx": null,
+  "profile_level": 1,
+  "results": "repl",
+  "trace_len": 256,
+  "mark_pin": null,
+  "sync_pin": null
+}

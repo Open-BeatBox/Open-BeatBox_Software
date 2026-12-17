@@ -8,8 +8,8 @@ from bb_pin_map import PinMap
 from can_protocol import MessageType, NosepokeCommand, Priority, parse_identifier
 
 class BlinkyModule(ModuleManager):
-    def __init__(self):
-        super().__init__(module_name="GENERIC")
+    def __init__(self, module_name="GENERIC"):
+        super().__init__(module_name=module_name)
         self._init_ir_beam()
         self.tasks.append(asyncio.create_task(self.blink()))
 
@@ -32,6 +32,11 @@ class BlinkyModule(ModuleManager):
             self.led.toggle()
             await asyncio.sleep(0.5)
 
-def main():
-    blinky = BlinkyModule()
+def main(role="GENERIC", instance=0):
+    blinky = BlinkyModule(module_name=role)
     asyncio.run(blinky.start_managers())
+
+# Boot goes through the generic main.py dispatcher; importing this module
+# (tests, REPL) must not touch the hardware.
+if __name__ == "__main__":
+    main()

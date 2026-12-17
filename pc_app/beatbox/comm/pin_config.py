@@ -10,7 +10,7 @@ class PinConfig:
     Load pins_config.cfg and expose
 
     * pin.bit_idx(name)  –>  bit index (0..15) used in the 16-bit BeatBox mask
-    * pin.num(name)  –>  physical Arduino pin number (22, 23 …)
+    * pin.num(name)  –>  controller pin number (firmware side: 22, 23 …)
     * pin.mask(names…) –> [hi, lo] bytes ready for BeatBox 'set'
 
     Bit positions are assigned by the **order** of the keys inside the
@@ -58,7 +58,7 @@ class PinConfig:
         return self._bit_index[name]
 
     def num(self, name: str) -> int:
-        """Return the physical Arduino pin number (int) for that output."""
+        """Return the controller pin number (firmware side) for that output."""
         return self._pin_number[name]
 
     def default_mask(self) -> List[int]:

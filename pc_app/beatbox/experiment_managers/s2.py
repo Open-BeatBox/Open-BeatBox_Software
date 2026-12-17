@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from pathlib import Path
 import time
 
 from typing import Dict, Any, List, Optional
 
 from beatbox.experiment_managers.base import SConfig, BaseExperimentManager
-from beatbox.experiment_managers.types import SubjectInfo, Edge, Phase, PhaseSpec, PerformanceData
+from beatbox.experiment_managers.types import SubjectInfo, Phase, PhaseSpec, PerformanceData
+from beatbox.experiment_managers.s1 import BeatBoxExperimentManagerS1
+
+from beatbox.comm.edges import Edge
+from beatbox_protocol.screen_patterns import ScreenPattern, PATTERN_LUT
 
 
 class S2Config(SConfig):
@@ -28,11 +31,6 @@ class S2Config(SConfig):
     right_screen_sequence: List[str]
 
 
-from beatbox.experiment_managers.s1 import BeatBoxExperimentManagerS1
-from beatbox.experiment_managers.patterns import PATTERN_ID, PATTERN_LUT, get_pin_names_from_pattern
-from beatbox.comm.pin_config import PinConfig
-
-
 class BeatBoxExperimentManagerS2(BeatBoxExperimentManagerS1):
     """
     Stage 2 experiment manager.
@@ -45,10 +43,8 @@ class BeatBoxExperimentManagerS2(BeatBoxExperimentManagerS1):
     """
     stage_number = 2
 
-    def __init__(self, experiment_folder, communicator,
-                 main_window=None, actuator_pins_cfg: PinConfig = None,
-                 subject_info: SubjectInfo = None):
-        super().__init__(experiment_folder, communicator, main_window, actuator_pins_cfg, subject_info)
+    def __init__(self, experiment_folder, hw, main_window=None, subject_info: SubjectInfo = None):
+        super().__init__(experiment_folder, hw, main_window, subject_info)
         self.corrective_loop_count = 0
         self.total_trials = 0
         self.total_correct_trials = 0  # correct response, regardless of valid/invalid
@@ -67,11 +63,8 @@ class BeatBoxExperimentManagerS2(BeatBoxExperimentManagerS1):
         self.left_touches = 0
         self.right_touches = 0
         # Store only the last N responses, where N = n_trials from config
-        self.config = S2Config(Path(__file__).parent.parent)
-        self.config.load()
-        n_trials = int(self.config.n_trials)
-        self.left_responses = deque(maxlen=n_trials)  # values: 'valid', 'invalid', 'incorrect'
-        self.right_responses = deque(maxlen=n_trials)
+        self.config = S2Config()
+        self._load_config()   # also sizes left/right_responses, see _on_config_loaded
         self._left_perf = 0.0
         self._right_perf = 0.0
         self._overall_perf = 0.0
@@ -197,12 +190,7 @@ class BeatBoxExperimentManagerS2(BeatBoxExperimentManagerS1):
     def _phase_show_stim(self):
         self._touch_result = None
         self._set_stimulus_show_timestamp()
-        left_pattern = self._get_side_pattern('l')
-        right_pattern = self._get_side_pattern('r')
-        left_names = get_pin_names_from_pattern(left_pattern, 'left')
-        right_names = get_pin_names_from_pattern(right_pattern, 'right')
-        names = [*left_names, *right_names]
-        self._activate_stimulus_outputs(names)
+        self._show_patterns(left_pattern=self._get_side_pattern('l'), right_pattern=self._get_side_pattern('r'))
 
     def _set_stimulus_show_timestamp(self):
         """Set the timestamp for when the stimulus is shown."""
@@ -213,9 +201,11 @@ class BeatBoxExperimentManagerS2(BeatBoxExperimentManagerS1):
         pattern_key = self._get_pattern_from_side(side)
         return PATTERN_LUT[pattern_key]
 
-    def _activate_stimulus_outputs(self, names):
-        """Set the outputs for the given pin names."""
-        self.set_outputs(on=names, flatten=True, flush=True)
+    def _show_patterns(self, left_pattern, right_pattern):
+        """Show one pattern per screen, every other output off, as one device update."""
+        with self.hw.batch(start='off'):
+            self.hw.left_screen.show(left_pattern)
+            self.hw.right_screen.show(right_pattern)
 
     def _phase_done(self):
         self.log(logging.INFO, f'Stage S{self.stage_number} is complete.')
@@ -223,18 +213,13 @@ class BeatBoxExperimentManagerS2(BeatBoxExperimentManagerS1):
         self.stageEnded.emit(self.config.s_level)
 
     def _flash_error(self):
-        names = get_pin_names_from_pattern(PATTERN_ID.BLINK, 'both')
-        # Setting both White and Black patterns makes the screen blink
-        self.set_outputs(on=names, flatten=True, flush=True)
-        self.actuatorsStateChanged.emit(self._mask(*names))  # tell GUI to show
+        self._show_patterns(left_pattern=ScreenPattern.BLINK, right_pattern=ScreenPattern.BLINK)
 
     def _stop_flash(self):
-        self.set_outputs(off=get_pin_names_from_pattern(PATTERN_ID.FULL_WHITE, 'both'),
-                         flatten=True, flush=False)
+        self.hw.all_off(flush=False)
         self.corrective_loop_count += 1
         self.total_corrective_loop_trials += 1
         self._emit_trial_data()
-        self.actuatorsStateChanged.emit(self._mask())  # tell GUI to show  # TODO: check
 
     def _phase_wait_pellet_retrieval(self):
         super()._phase_wait_pellet_retrieval()
@@ -328,7 +313,7 @@ class BeatBoxExperimentManagerS2(BeatBoxExperimentManagerS1):
         """Turn screens off, drop pellet, wait ITI, start next trial."""
         self._reward_left = 1
         self._handle_screen_touch()
-        self.turn_off_screens()
+        self.hw.all_off(flush=False)  # screens off (and every other output)
 
     def _handle_incorrect_response(self):
         """Flash white, then wait the **same** ITI before retrying."""
@@ -458,8 +443,7 @@ class BeatBoxExperimentManagerS2(BeatBoxExperimentManagerS1):
 
     def log(self, level: int, message: str, state_bits: Optional[Dict[str, Any]] = None, summary: bool = False):
         BaseExperimentManager.log(self, level, message)
-        state_bits = state_bits if state_bits is not None else self._get_sensor_bits_from_state_value(
-            self._last_state_value)
+        state_bits = state_bits if state_bits is not None else self.hw.sensors.bits
         if self.csv_logger and not summary:  # full logging is already done at each pin stage change
             total_trials = self.get_total_trial_count()
             self.csv_logger.log(
@@ -519,6 +503,12 @@ class BeatBoxExperimentManagerS2(BeatBoxExperimentManagerS1):
 
     def set_experiment_folder(self, experiment_folder):
         super().set_experiment_folder(experiment_folder)
+
+    def _on_config_loaded(self):
+        """Keep the last n_trials responses per side, n_trials from the loaded config."""
+        n_trials = int(self.config.n_trials)
+        self.left_responses = deque(maxlen=n_trials)  # values: 'valid', 'invalid', 'incorrect'
+        self.right_responses = deque(maxlen=n_trials)
 
     def _goto(self, phase: Phase, *, extra_ms: int = 0):
         super()._goto(phase, extra_ms=extra_ms)

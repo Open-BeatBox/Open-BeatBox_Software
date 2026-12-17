@@ -1,5 +1,7 @@
 """Mock BBDeviceWidget factory for testing without real serial ports."""
 
+from __future__ import annotations  # BBDeviceWidget is only imported inside make_mock_device
+
 from unittest.mock import MagicMock
 from pathlib import Path
 
@@ -15,7 +17,7 @@ def make_mock_communicator():
     """
     comm = MagicMock()
     for sig_name in ('connected', 'handshakeCompleted', 'errorOccurred',
-                     'stateValueReceived', 'messageReceived'):
+                     'connectionLost', 'stateValueReceived', 'messageReceived'):
         sig = MagicMock()
         sig.connect    = MagicMock()
         sig.disconnect = MagicMock()
@@ -31,7 +33,7 @@ def make_mock_communicator():
 
 def make_mock_device(stage='S1', name='Test Box',
                      experiment_folder='', subject_info=None,
-                     **kwargs) -> "BBDeviceWidget":
+                     **kwargs) -> BBDeviceWidget:
     """Create a BBDeviceWidget with a mock communicator.
 
     No real serial port needed. ``experiment_folder`` should point

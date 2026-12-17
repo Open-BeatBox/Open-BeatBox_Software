@@ -1,0 +1,8 @@
+# Same bytes in every checkout, whatever the platform or core.autocrlf:
+# the deploy build id hashes the files copied to the boards.
+# (Submodules follow their own .gitattributes, not this one.)
+*.py text eol=lf
+*.json text eol=lf
+*.cfg text eol=lf
+*.md text eol=lf
+*.sh text eol=lf

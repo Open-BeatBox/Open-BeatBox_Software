@@ -1,0 +1,2 @@
+{"level": 1, "alert_ms": 1000, "stats_ms": 10000,
+ "thresholds_us": {"can_rx_cb": 3000, "ser_tx_wait": 30000}}

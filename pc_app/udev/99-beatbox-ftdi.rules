@@ -1,0 +1,10 @@
+# Optional fallback, only needed if the app warns that the FTDI latency timer
+# is not 1 ms. The app normally gets 1 ms without root (low-latency mode on the
+# port, see pc_app/beatbox/comm/ftdi_latency.py).
+#
+# Sets the latency timer of every FTDI USB-serial adapter to 1 ms when it is
+# plugged in. Install once, as root:
+#   sudo cp 99-beatbox-ftdi.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+# then unplug and replug MAIN's USB cable.
+ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"

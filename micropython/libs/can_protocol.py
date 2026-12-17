@@ -87,6 +87,23 @@ class IRBarrierCommand:
     BARRIER_EVENT = 0x1
 
 
+class BenchCommand:
+    """Bench traffic, only present when bench mode is on (doc/bench_design.md).
+
+    Requests: sent by MAIN only, module field = BENCH, TYPE=10,
+              payload[0] = target module id (BROADCAST = every node).
+    Replies:  sent on the replying node's OWN module id, TYPE=11, CMD=REPLY,
+              so concurrent replies never share an identifier.
+              REPLY is therefore reserved in every module's response namespace.
+    """
+    # requests (module = BENCH)
+    PING = 0x0
+    CTRL = 0x1
+    INJECT = 0x2
+    # responses (module = sender)
+    REPLY = 0x3
+
+
 # Module registry for seamless ID, ID_NAME, CAN_ID conversion
 class ModuleMap:
     _entries = [
@@ -98,11 +115,13 @@ class ModuleMap:
         ("SCREEN_RIGHT", 0x5),
         ("LIGHTING", 0x6),
         ("IR_BARRIER", 0x7),
+        ("BENCH", 0xE),  # bench traffic only (MAIN -> nodes requests)
         ("BROADCAST", 0xF),
     ]
     name_to_id = {name: mid for name, mid in _entries}
     id_to_name = {mid: name for name, mid in _entries}
     BROADCAST_ID = name_to_id["BROADCAST"]
+    BENCH_ID = name_to_id["BENCH"]
 
     @classmethod
     def get_id(cls, value):

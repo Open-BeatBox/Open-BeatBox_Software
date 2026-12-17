@@ -2,6 +2,7 @@
 
 Emits ``manualSetRequested`` when the user toggles any control.
 The parent window wires this signal to the experiment manager.
+Pin names and order come from the device (``BeatBoxMainHwModule``).
 """
 
 from qtpy.QtCore import Qt, Signal
@@ -22,9 +23,9 @@ class HardwarePanel(QWidget):
     """
     manualSetRequested = Signal(list, object)  # checked list[bool], rgb tuple|None
 
-    def __init__(self, manager, with_neopixels=False, parent=None):
+    def __init__(self, hw, with_neopixels=False, parent=None):
         super().__init__(parent)
-        self._mgr = manager
+        self._hw = hw
         self._with_neopixels = with_neopixels
 
         self.actuator_controls: dict[str, QWidget] = {}
@@ -40,19 +41,13 @@ class HardwarePanel(QWidget):
 
         self._build_ui()
 
-    def set_manager(self, manager):
-        """Point at a new manager after a stage transition."""
-        self._mgr = manager
-
-    # ─── Delegate to manager properties ────────────────────────────────────────
-
     @property
     def _act_cfg(self) -> PinConfig:
-        return self._mgr.actuator_pins_cfg
+        return self._hw.actuator_cfg
 
     @property
     def _sen_cfg(self) -> PinConfig:
-        return self._mgr.sensors_pins_config
+        return self._hw.sensor_cfg
 
     # ─── UI construction ──────────────────────────────────────────────
 
@@ -198,10 +193,15 @@ class HardwarePanel(QWidget):
                 led.set_state(state)
 
     def paint_actuators(self, payload: list[int]):
-        """Update actuator LEDs from an outgoing [hi, lo] payload."""
+        """Update actuator LEDs from an outgoing [hi, lo] payload.
+
+        LEDs are laid out by panel group (general pins, then left, then right),
+        which is not the bit order of the word, so each LED reads the bit the
+        pin config assigns to its pin.
+        """
         word = (payload[0] << 8) | payload[1]
-        for idx, pin_name in enumerate(self.actuator_leds):
-            self.actuator_leds[pin_name].set_state(bool((word >> idx) & 1))  # FIXME: looks like business logic
+        for pin_name, led in self.actuator_leds.items():
+            led.set_state(bool((word >> self._act_cfg.bit_idx(pin_name)) & 1))
 
     def show_pellet_alert(self, loop_count: int):
         """Show or clear the pellet delivery warning based on loop count."""
