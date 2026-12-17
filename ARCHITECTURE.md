@@ -1,5 +1,10 @@
 # Beatbox — software architecture
 
+> **Public copy.** This file comes from the ICM development repository at tag
+> `V0.0.rc` (commit `d739cb2`, `04_code/README.md`); only paths and links were adapted to this
+> repository's layout. "README" below means this repository's
+> [README](README.md).
+
 Beatbox is an autonomous behavioural box. A host application runs the
 experimental protocol; the box executes it and reports what the animal does.
 This repository holds both sides: the PC application and the module firmware.
@@ -9,33 +14,13 @@ This repository holds both sides: the PC application and the module firmware.
 ## ⚠️ Disclaimer
 
 This is an ongoing development version. Interfaces, CAN payloads and the host
-wire protocol are still moving. See [Roadmap](#roadmap) for the changes that are
-already planned.
+wire protocol are still moving. Known issues and planned work:
+[ROADMAP](ROADMAP.md). Installation: [README](README.md#install)
+(app) and [boards guide](micropython/doc/boards.md) (board tools). Tests and
+conventions: [CONTRIBUTING](CONTRIBUTING.md).
 
-In the Micropython code especially, the previous prototype version is referred as Beatbox V2 or bbv2. 
-
----
-
-## Roadmap
-
-Several development tasks are already planned, in rough order of priority:
-
-- **Fix the intermittent handshake failure** between the application and `MAIN`.
-- **Investigate CAN frame loss.** `MAIN` appears to drop messages under bursts of
-  traffic — a `SCAN` reply, for example. The cause needs to be identified and fixed.
-- **Evaluate and improve MicroPython performance.** The current implementation can
-  feel laggy under load, notably when IR barrier events arrive in rapid succession.
-  - The bottleneck is the MicroPython code, not the CAN bus. Viper and native
-    emitters should be applied to the critical sections first.
-  - The CAN bus is currently serviced by an async task; an interrupt-driven
-    approach is worth investigating.
-  - Debounce handling also needs optimising.
-- **Add graph plotting** to the PC application.
-- **Add log storage** to the main module, and make logging consistent across modules.
-- **Clean up the repository structure**, which is currently somewhat disorganised.
-- **Revise naming.** Module and file names inherited from the previous generation are
-  confusing. When migrating the app and firmware to the new version, adopt clearer
-  names and drop the old nomenclature where appropriate.
+In the MicroPython code especially, the previous prototype version is referred
+to as Beatbox V2 or bbv2.
 
 ---
 
@@ -75,6 +60,62 @@ now CAN messages.
 
 CLI mode is a development tool, selected at deploy time. It replaces the V2
 link, so it is never active during an experiment.
+
+---
+
+## The host link (V2 emulation)
+
+> This describes the current link, which emulates the previous generation and
+> is meant to be replaced ([ROADMAP 1.2](ROADMAP.md#1-timing-and-data-integrity)).
+> Read the code for details: MAIN's side is
+> `micropython/modules/main_module/bb_v2_comm.py` (`V2WireCodec`), the app's
+> side `pc_app/beatbox/comm/serial_com.py` (`BeatBoxCommunicator`).
+
+What travels between `pc_app` and MAIN in V2 mode (the default,
+`CLI_MODE = False`). The frame format itself (CRC8, message types) is defined
+once, in the
+[beatbox-protocol](https://gitlab.com/icm-institute/rnd-unit-public/rnd_unit_libs/beatbox-protocol)
+package used by both sides. The protocol emulates the previous generation
+(BB Mega V2, an ATmega): the app writes a 16-bit output word and reads an
+8-bit input byte; MAIN turns those into CAN messages.
+
+**Physical link.** MAIN's UART0 (TX GP0, RX GP1), 921600 baud 8N1, through the
+FT230X soldered on the MAIN board; one text line per frame, `\n`-terminated.
+MAIN's debug output stays on its own USB REPL, never on this link.
+
+**Frames.** Two shapes:
+
+- **raw**: `<command>:r00<payload>`, no CRC. Only MAIN's boot and handshake
+  frames.
+- **framed**: `<command>:<type><seq><payload><crc>`, with `type` one character
+  (`s`, `x`…), `seq` and `crc` two hex digits. CRC8 (polynomial `0x07`) over
+  everything before it.
+
+Examples from one session (produced by the current codec; `build` and `mpy`
+values are illustrative):
+
+```
+MAIN → starting:r00
+MAIN → inited:r00
+MAIN → ready:r00handshake(status=WAITING,proto=0.2.1,build=1a2b3c4d,mpy=1.28.0)
+app  → ready:x05cb
+MAIN → ready:r00handshake(status=RECEIVED,proto=0.2.1,build=1a2b3c4d,mpy=1.28.0)
+MAIN → state:x061f80                  input byte 0x1f
+app  → set:x0600039b                  output word 0x0003
+MAIN → ack:s06set_from…<crc>          ack, echoing the PREVIOUS output word
+MAIN → done:s06c2                     outputs applied
+MAIN → error:s07Seq mismatch(set:x090003ab)be
+```
+
+**Handshake.** MAIN repeats `ready:handshake(status=WAITING,…)` every 0.5 s
+until the app's `ready` arrives (the app resends it on every `WAITING`), then
+answers `status=RECEIVED` once. The handshake frame also carries MAIN's
+beatbox-protocol version (`proto`), the id of the code deployed on it
+(`build`) and its MicroPython release (`mpy`); the app writes them in the
+session CSV and warns if MAIN's protocol major.minor differs from its own.
+
+**Inputs carry no time.** MAIN sends `state:` when an emulated input changes;
+the app timestamps the event when it parses the line.
 
 ---
 
@@ -133,25 +174,42 @@ testable on CPython.
 
 ```
 ./
-├── pc_app/                  host application (PC)
-├── micropython/             module firmware — see its own README
-│   └── libs/beatbox-protocol/   shared host wire format (git submodule)
-└── README.md
+├── pc_app/                    host application (PC) — see pc_app/doc/README.md
+│   ├── beatbox/               the Python package (GUI, serial link, experiment managers)
+│   ├── doc/
+│   └── tests/
+├── micropython/               module firmware — see its own README
+│   ├── doc/                   host link, bench guide and design, design studies
+│   ├── libs/beatbox-protocol/ git submodule: the host frame format
+│   └── ...
+├── tests_and_measurements/    bench and rig validation reports (no raw data)
+├── ROADMAP.md, CONTRIBUTING.md, CHANGELOG.md
+└── ARCHITECTURE.md            this file
 ```
 
-`beatbox_protocol` (crc.py, message.py) is the single definition of the host
-frame format. It lives in its own repository, shared by the application and the
-firmware: `pc_app` installs it as a dependency, and the firmware gets it through
-the `micropython/libs/beatbox-protocol` submodule, with a flat fallback for the
-on-board layout. Neither side can drift from the other.
-
-The application is tested against `beatbox-protocol` commit `d76b83b7`; the
-submodule is pinned to that commit.
+`beatbox_protocol` is the single definition of the host frame format (CRC8,
+message types). It lives in its own repository,
+[beatbox-protocol](https://gitlab.com/icm-institute/rnd-unit-public/rnd_unit_libs/beatbox-protocol).
+The application installs it with pip; the firmware copies it from the git
+submodule, with a flat fallback for the on-board layout. Each side may run a
+different version: MAIN reports its version at the handshake and the app warns
+on a mismatch ([ROADMAP 2](ROADMAP.md#2-protocol-and-versions)).
 
 ---
 
 ## Where to read next
 
+- **Running experiments, installing, changing the settings** (no
+  programming background needed): the [repository README](README.md);
+  boards: [boards guide](micropython/doc/boards.md)
+
+- **Application** — running it, session files, timestamps:
+  [`pc_app/doc/README.md`](pc_app/doc/README.md)
+- **Serial link app ⇄ MAIN** — [above](#the-host-link-v2-emulation), and the
+  code
+- **Timing measurements** — [bench user guide](micropython/doc/bench.md),
+  [design](micropython/doc/bench_design.md),
+  [results](tests_and_measurements/README.md)
 - **CAN protocol** — identifier layout, per-module commands and payloads:
   [`micropython/beatbox_intermodule_protocol.MD`](micropython/beatbox_intermodule_protocol.MD)
 - **Host command grammar** — `micropython/libs/cli_protocol.py`, shared verbatim

@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Final, Union, Mapping, Callable, Any
 
+from beatbox.comm.edges import Edge
+
 ANY_PIN: Final = object()
 
 
@@ -23,12 +25,6 @@ class SubjectInfo:
     def as_string(self) -> str:
         return (f"Subject Info: ID={self.subject_id}, Weight={self.weight}g, Box={self.box}, "
                 f"Sex={self.sex}, Light Cycle={self.light_cycle}")
-
-
-class Edge(Enum):
-    RISING = 'rising'
-    FALLING = 'falling'
-    BOTH = 'both'
 
 
 RelevantPins = Union[

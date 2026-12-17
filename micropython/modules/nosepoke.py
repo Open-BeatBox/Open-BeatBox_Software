@@ -8,8 +8,8 @@ from can_protocol import MessageType, NosepokeCommand, Priority, parse_identifie
 from bb_pin_map import NosepokePins as PinMap
 
 class NosepokeModule(ModuleManager):
-    def __init__(self):
-        super().__init__(module_name="NOSEPOKE")
+    def __init__(self, module_name="NOSEPOKE"):
+        super().__init__(module_name=module_name)
         self.beam_broken = False
         # Pass the callback to send CAN message immediately
         self._init_ir_beam()
@@ -55,8 +55,11 @@ class NosepokeModule(ModuleManager):
             await asyncio.sleep(0.1)
 
 # Start tasks
-def main():
-    nose_poke = NosepokeModule()
+def main(role="NOSEPOKE", instance=0):
+    nose_poke = NosepokeModule(module_name=role)
     asyncio.run(nose_poke.start_managers())
 
-main()
+# Boot goes through the generic main.py dispatcher; importing this module
+# (tests, REPL) must not touch the hardware.
+if __name__ == "__main__":
+    main()

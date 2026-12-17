@@ -1,12 +1,10 @@
 import logging
-from collections import deque
-from pathlib import Path
 from typing import List
 
 from beatbox.experiment_managers.s2 import S2Config
 from beatbox.experiment_managers.s3 import BeatBoxExperimentManagerS3
-from beatbox.experiment_managers.types import SubjectInfo, Edge, Phase, PhaseSpec
-from beatbox.comm.pin_config import PinConfig
+from beatbox.experiment_managers.types import SubjectInfo, Phase, PhaseSpec
+from beatbox.comm.edges import Edge
 
 
 class S4Config(S2Config):
@@ -37,16 +35,12 @@ class BeatBoxExperimentManagerS4(BeatBoxExperimentManagerS3):
     """
     stage_number = 4
 
-    def __init__(self, experiment_folder, communicator, main_window=None, actuator_pins_cfg: PinConfig = None,
-                 subject_info: SubjectInfo = None):
-        super().__init__(experiment_folder, communicator, main_window, actuator_pins_cfg, subject_info=subject_info)
+    def __init__(self, experiment_folder, hw, main_window=None, subject_info: SubjectInfo = None):
+        super().__init__(experiment_folder, hw, main_window, subject_info=subject_info)
         # Override config to use S2Config, but load S4-specific values from experiment.cfg
-        self.config = S4Config(Path(__file__).parent.parent)
+        self.config = S4Config()
         self.config.s_level = 'S4'  # For experiment.cfg section, but config spec is S4
-        self.config.load()
-        n_trials = int(self.config.n_trials)
-        self.left_responses = deque(maxlen=n_trials)
-        self.right_responses = deque(maxlen=n_trials)
+        self._load_config()   # also sizes left/right_responses (S2._on_config_loaded)
         self.stage_status = None
 
         self._reward_left = 0

@@ -1,0 +1,7 @@
+{
+  "_comment": "uart = FTDI link to MAIN; repl = role -> USB REPL of boards connected during the run (results are only collected from these)",
+  "uart": {"port": "/dev/serial/by-id/usb-FTDI_FT230X_Basic_UART_DK0L0HP9-if00-port0", "baud": 921600},
+  "repl": {
+    "MAIN": "/dev/serial/by-id/usb-MicroPython_Board_in_FS_mode_e4653892a31a5321-if00"
+  }
+}

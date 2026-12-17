@@ -15,7 +15,7 @@ from tests.mock_device import make_mock_device
 
 def _make_app_with_mock_devices(experiment_folder: str, n_devices: int = 2):
     """Create a MultiDeviceApp with mock communicators — no real serial ports."""
-    from beatbox.gui.arduino_control_app import MultiDeviceApp
+    from beatbox.gui.app import MultiDeviceApp
 
     device_configs = []
     for i in range(n_devices):
@@ -29,8 +29,6 @@ def _make_app_with_mock_devices(experiment_folder: str, n_devices: int = 2):
                 if hasattr(make_mock_device, '__wrapped__')
                 else None,  # handled below
             with_neopixels=False,
-            n_trials=10,
-            inter_trial_interval=5000,
             transition=True,
         ))
     return device_configs
@@ -40,7 +38,7 @@ class TestGUIBoot:
     """Smoke tests — verify the GUI builds without crashing."""
 
     def test_single_device_boot(self, qtbot, experiment_folder):
-        from beatbox.gui.arduino_control_app import MultiDeviceApp
+        from beatbox.gui.app import MultiDeviceApp
         from tests.mock_device import make_mock_communicator
 
         configs = [dict(
@@ -50,8 +48,6 @@ class TestGUIBoot:
             experiment_folder=str(experiment_folder),
             communicator=make_mock_communicator(),
             with_neopixels=False,
-            n_trials=10,
-            inter_trial_interval=5000,
             transition=False,
         )]
         window = MultiDeviceApp(configs)
@@ -59,7 +55,7 @@ class TestGUIBoot:
         assert window._devices[0].name == 'Mock Box 1'
 
     def test_multi_device_boot(self, qtbot, experiment_folder):
-        from beatbox.gui.arduino_control_app import MultiDeviceApp
+        from beatbox.gui.app import MultiDeviceApp
         from tests.mock_device import make_mock_communicator
 
         configs = []
@@ -72,8 +68,6 @@ class TestGUIBoot:
                 experiment_folder=str(experiment_folder),
                 communicator=make_mock_communicator(),
                 with_neopixels=False,
-                n_trials=10,
-                inter_trial_interval=5000,
                 transition=True,
             ))
         window = MultiDeviceApp(configs)
@@ -85,7 +79,7 @@ class TestGUIBoot:
         assert window._devices[2].name == 'Mock Box 3'
 
     def test_card_selection(self, qtbot, experiment_folder):
-        from beatbox.gui.arduino_control_app import MultiDeviceApp
+        from beatbox.gui.app import MultiDeviceApp
         from tests.mock_device import make_mock_communicator
 
         configs = []
@@ -137,7 +131,7 @@ if __name__ == '__main__':
         for f in src_specs.glob('*.config.spec'):
             shutil.copy(f, specs_dir / f.name)
 
-    from beatbox.gui.arduino_control_app import MultiDeviceApp
+    from beatbox.gui.app import MultiDeviceApp
 
     configs = []
     for i in range(3):
@@ -153,8 +147,6 @@ if __name__ == '__main__':
             experiment_folder=tmp_dir,
             communicator=make_mock_communicator(),
             with_neopixels=False,
-            n_trials=10,
-            inter_trial_interval=5000,
             transition=True,
         ))
 

@@ -1,7 +1,8 @@
+import collections
 import logging
-import time
-import platform
+import re
 import threading
+import time
 from datetime import datetime
 
 import serial
@@ -10,22 +11,31 @@ from PyQt5.QtCore import pyqtSignal
 from serial.tools import list_ports
 
 from beatbox_protocol import BeatBoxMessage
+from beatbox.comm.ftdi_latency import ensure_low_latency
+from beatbox.version import PROTOCOL_VERSION, app_revision, protocol_mismatch
 from beatbox.gui.bb_logging import logger  # shared logger
 
 IN_TEST = 'pytest' in globals()
 DEBUG = True
 
-from serial.tools import list_ports
+# MAIN answers every frame it receives (ack, error, done...). If a frame sent
+# after the handshake gets no reply at all for this long, the link is
+# considered lost even though the serial port is still open (MAIN hung, FTDI
+# still powered). Only checked while a reply is pending: an idle link with
+# nothing sent is never timed out.
+REPLY_TIMEOUT_S = 30
+_REPLY_CHECK_MS = 1000
+
 
 # Known BeatBox-compatible USB identifiers
 _BEATBOX_USB_IDS: set[tuple[int, int]] = {
-    (0x2341, 0x0042),  # Arduino SA — Mega 2560 R3
+    (0x2341, 0x0042),  # Arduino SA — Mega 2560 R3 (protocol v2 board)
     (0x2A03, 0x0042),  # dog hunter AG — Mega 2560 Rev3
 }
 
 # Broader fallback: any board from these vendors
 _FTDI_VID = 0x0403  # FTDI — always included regardless of PID or other matches
-_KNOWN_ARDUINO_VIDS: set[int] = {
+_KNOWN_USB_SERIAL_VIDS: set[int] = {
     0x2341,  # Arduino SA
     0x2A03,  # dog hunter AG / Arduino.org
     0x1A86,  # CH340 (cheap clones)
@@ -41,7 +51,7 @@ def get_platform_serial_ports(beatbox_only: bool = True) -> list:
     ----------
     beatbox_only : bool
         If True, only return ports matching known BeatBox USB VID/PID pairs.
-        Falls back to known Arduino vendor IDs if no exact matches found.
+        Falls back to known microcontroller / USB-serial vendor IDs if no exact matches found.
         If False, return all serial ports.
     """
     all_ports = list_ports.comports()
@@ -59,14 +69,33 @@ def get_platform_serial_ports(beatbox_only: bool = True) -> list:
     if combined:
         return combined
 
-    # Fall back to known Arduino vendors
+    # Fall back to known microcontroller / USB-serial vendors
     vendor = [p for p in all_ports
-              if p.vid is not None and p.vid in _KNOWN_ARDUINO_VIDS]
+              if p.vid is not None and p.vid in _KNOWN_USB_SERIAL_VIDS]
     if vendor:
         return vendor
 
     # Last resort: return everything (user can pick manually)
     return all_ports
+
+def handshake_fields(payload) -> dict:
+    """key=value fields of MAIN's ``ready:handshake(status=...,proto=...,build=...,mpy=...)``.
+
+    proto: MAIN's beatbox_protocol version, build: id of the code deployed on
+    MAIN (deploy_module.py), mpy: its MicroPython release. Older firmware
+    sends only status, or nothing.
+    """
+    return dict(re.findall(r'([A-Za-z_]+)=([^,()\s]*)', str(payload)))
+
+
+def handshake_status(payload) -> str | None:
+    """Status in MAIN's ``ready:handshake(status=...)`` frame.
+
+    'WAITING' (MAIN has not received the app's ready yet), 'RECEIVED'
+    (confirmed), '' (firmware before the confirmed handshake), or None.
+    """
+    return handshake_fields(payload).get('status')
+
 
 class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to use signals and slots
     """
@@ -80,10 +109,18 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
     - errorOccurred: emitted when an error occurs during communication.
     - handshakeCompleted: emitted when the handshake is completed successfully.
     - connected: emitted when the serial port is successfully connected.
+    - connectionLost: emitted once per connection, with a reason, when the link
+      to MAIN goes down after connecting (serial I/O error, e.g. the USB cable
+      unplugged or the board powered off, the reader thread stopping, or no
+      reply from MAIN for REPLY_TIMEOUT_S after sending a frame).
 
     Attributes:
     - baud_rate: the baud rate for the serial connection (default is 115200).
-    - serial_timeout: the timeout for the serial connection (default is 2 seconds).
+    - serial_timeout: timeout of each serial read, in seconds. A read returns
+      as soon as bytes arrive, so this only bounds how long the reader thread
+      takes to notice close().
+    - handshake_timeout: how long handshake() waits for MAIN's ready, in
+      seconds (MAIN may still be booting).
     - serial_port: the serial port object (initialized to None).
     - rx_buffer: the buffer for received data (initialized to an empty byte string).
     - sequence: the current sequence number for messages (initialized to 0).
@@ -95,18 +132,32 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
     errorOccurred = pyqtSignal(str)
     handshakeCompleted = pyqtSignal()
     connected = pyqtSignal()
+    connectionLost = pyqtSignal(str)  # reason, emitted once per connection
     stateValueReceived = pyqtSignal(int)  # the word representing the state of the BeatBox digital inputs
 
-    def __init__(self, baud_rate=115200, serial_timeout=2, port='', parent=None):
+    def __init__(self, baud_rate=115200, serial_timeout=0.1, port='', parent=None,
+                 handshake_timeout=10):
         super().__init__(parent)
         self.baud_rate = baud_rate
         self.serial_timeout = serial_timeout
+        self.handshake_timeout = handshake_timeout
         self.serial_port = None
         self.rx_buffer = b""
         self.sequence = 0
+        # Sequence numbers of frames sent after the handshake and not acked yet,
+        # oldest first. MAIN acks every frame in order.
+        self._unacked = collections.deque(maxlen=64)
         self.last_message = b""
         self._stop_flag = False
         self._reader_thread = None
+        self.latency_timer_ms = None   # FTDI latency timer read back at connect (Linux), see ftdi_latency
+        self.main_version = {}         # proto/build/mpy from MAIN's handshake (empty: old firmware)
+        self._link_lost = False
+        self._link_lock = threading.Lock()  # reader thread and writes may both report a loss
+        self._awaiting_reply_since = None   # time.monotonic() of the oldest unanswered frame
+        self._reply_watchdog = QtCore.QTimer(self)
+        self._reply_watchdog.setInterval(_REPLY_CHECK_MS)
+        self._reply_watchdog.timeout.connect(self._check_reply_timeout)
         self.verbose = DEBUG
 
         if port:
@@ -119,6 +170,11 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
                 port=port_name,
                 baudrate=self.baud_rate,
                 timeout=self.serial_timeout)
+            self.latency_timer_ms = ensure_low_latency(self.serial_port)
+            self._link_lost = False
+            self._stop_flag = False
+            self._awaiting_reply_since = None
+            self._reply_watchdog.start()
             # self.flush()
             self.connected.emit()
             logger.debug(f"Connection established to {port_name}, starting reader thread.")
@@ -139,18 +195,72 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
         return seq
 
     def send_message(self, command_name: str, payload: str | list[int] = ""):
-        self.last_message = BeatBoxMessage.from_parts(command_name, self._next_sequence(), payload)  # TODO: use for ack handling
+        seq = self._next_sequence()
+        self.last_message = BeatBoxMessage.from_parts(command_name, seq, payload)
+        self._unacked.append(seq)
         self._write(self.last_message.to_bytes())
 
     def _write(self, message: bytes):
+        if self._link_lost:
+            # Already reported once; do not raise one error per write.
+            logger.debug(f"Link lost, dropping: {message.decode()}")
+            return
         if self.serial_port and self.serial_port.is_open:
             try:
                 self.serial_port.write(message)
                 logger.debug(f"Sent: {message.decode()}")
+                if self._awaiting_reply_since is None:
+                    self._awaiting_reply_since = time.monotonic()
+            except (serial.SerialException, OSError) as e:
+                self._report_connection_lost(f"write failed: {e}")
             except Exception as e:
                 self.errorOccurred.emit(f"Error sending message: {e}")
         else:
             self.errorOccurred.emit("Serial port not open.")
+
+    def _check_reply_timeout(self):
+        """Called every second by the watchdog timer (Qt main thread)."""
+        since = self._awaiting_reply_since
+        if since is None or self._link_lost or self._stop_flag:
+            return
+        if time.monotonic() - since >= REPLY_TIMEOUT_S:
+            self._report_connection_lost(f"no reply from MAIN for {REPLY_TIMEOUT_S} s")
+
+    def _report_connection_lost(self, reason: str):
+        """Close the port and emit ``connectionLost`` once for this connection.
+
+        Called from the reader thread or from a write, so it must be idempotent.
+        ``close()`` sets the stop flag first, so a deliberate close is never
+        reported as a lost link.
+        """
+        with self._link_lock:
+            if self._link_lost or self._stop_flag:
+                return
+            self._link_lost = True
+            self._stop_flag = True
+        port_name = self.serial_port.port if self.serial_port else '?'
+        logger.error(f"Serial connection lost on {port_name}: {reason}")
+        try:
+            if self.serial_port:
+                self.serial_port.close()
+        except Exception:
+            pass
+        self.connectionLost.emit(reason)
+
+    def _record_main_version(self, payload) -> None:
+        fields = handshake_fields(payload)
+        self.main_version = {k: fields.get(k, 'unknown') for k in ('proto', 'build', 'mpy')}
+        logger.info(self.versions_text())
+        warning = protocol_mismatch(self.main_version['proto'])
+        if warning:
+            logger.warning(warning)
+
+    def versions_text(self) -> str:
+        """One line with what the app and MAIN run (logs and session CSV)."""
+        main = self.main_version or {'proto': 'unknown', 'build': 'unknown', 'mpy': 'unknown'}
+        return (f"Versions: app {app_revision()}, beatbox_protocol {PROTOCOL_VERSION}; "
+                f"MAIN build {main['build']}, beatbox_protocol {main['proto']}, "
+                f"MicroPython {main['mpy']}")
 
     def handshake(self) -> bool:
         # Flush input buffer
@@ -165,14 +275,17 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
         self.rx_buffer = b''
         self.serial_port.reset_input_buffer()
 
+        # MAIN takes the sequence number of this ready as the reference for
+        # the next frame (bb_v2_comm._sync_seq_on_ready).
         seq = self._next_sequence()
+        self._unacked.clear()
         command = str(BeatBoxMessage.from_parts('ready', seq)).encode()
         try:
             self.serial_port.write(command)
             logger.debug(f"Sent handshake: {command.decode()}")
             start = datetime.now().timestamp()
 
-            while (datetime.now().timestamp() - start) < self.serial_timeout:
+            while (datetime.now().timestamp() - start) < self.handshake_timeout:
                 data = self.serial_port.read(self.serial_port.in_waiting or 1)
                 if data:
                     # Some USB-UART adapters inject NUL bytes around line endings.
@@ -184,16 +297,36 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
                     if not line:
                         continue
 
-                    msg = BeatBoxMessage(line.decode())
+                    # Boot noise must not abort the handshake: skip anything unparsable.
+                    try:
+                        text = line.decode()
+                        msg = BeatBoxMessage(text)
+                    except Exception as e:  # UnicodeDecodeError, ValueError, IndexError…
+                        logger.debug(f"Ignoring unparsable pre-handshake line {line!r}: {e}")
+                        continue
+
                     if msg.command == "ready":
-                        logger.debug(f"Received handshake response: {line.decode()}")
+                        status = handshake_status(msg.payload)
+                        if status == 'WAITING':
+                            # MAIN has not received our ready (it was booting when
+                            # we sent it): send it again until MAIN confirms.
+                            self.serial_port.write(command)
+                            logger.debug(f"MAIN still waiting ({text}), sent handshake again.")
+                            continue
+                        if status != 'RECEIVED':
+                            # Firmware before the confirmed handshake: status always empty.
+                            logger.warning(f'MAIN does not confirm the handshake ("{text}"): '
+                                           'update MAIN\'s firmware. Outputs may not respond '
+                                           'if MAIN was still booting.')
+                        logger.debug(f"Received handshake response: {text}")
+                        self._record_main_version(msg.payload)
                         self.handshakeCompleted.emit()
                         self.start_reader_thread()
                         return True
                     if msg.command in ('starting', 'inited'):
-                        logger.debug(f"MCU startup frame: {line.decode()}")
+                        logger.debug(f"MCU startup frame: {text}")
                         continue
-                    logger.debug(f"Ignoring pre-handshake frame: {line.decode()}")
+                    logger.debug(f"Ignoring pre-handshake frame: {text}")
 
                 time.sleep(0.02)
 
@@ -219,7 +352,17 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
             logger.error("Serial port not open, cannot flush input buffer.")
 
     def _read_loop(self):
-        """Dedicated thread function that blocks on reading incoming data."""
+        """Dedicated thread function that blocks on reading incoming data.
+
+        Any exit not requested by ``close()`` means nothing is read from MAIN
+        any more, so it is reported as a lost connection.
+        """
+        try:
+            self._read_lines()
+        finally:
+            self._report_connection_lost("serial reader stopped (see the log for the last error)")
+
+    def _read_lines(self):
         while not self._stop_flag:
             line = None  # For error reporting
             message = None  # For error reporting
@@ -229,11 +372,8 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
                 if not data:
                     raise BufferError("No byte available or EOF reached.")
 
-                self.rx_buffer += data
-
-                if self.rx_buffer.count(b'ready:') > 1:
-                    logger.debug("Multiple handshake messages received, taking the latest one.")
-                    self.rx_buffer = self.rx_buffer.rsplit(b'ready:', 1)[-1]
+                # Some USB-UART adapters inject NUL bytes around line endings.
+                self.rx_buffer += data.replace(b'\x00', b'')
 
                 # Process complete lines
                 while b'\n' in self.rx_buffer:
@@ -243,21 +383,36 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
                     line = line.strip()
                     if not line:
                         continue # empty line
-                    # Parse the line into a BeatBoxMessage
-                    message = BeatBoxMessage.from_bytes(line)
-                    if not message.is_valid():
-                        raise Exception(f"Invalid message received: {line}, {message.get_error()}")
+                    # A corrupted line is dropped, not fatal. It may have been a
+                    # state frame (a sensor event), so it is logged as a warning.
+                    try:
+                        message = BeatBoxMessage.from_bytes(line)
+                        error = None if message.is_valid() else message.get_error()
+                    except (ValueError, IndexError, UnicodeDecodeError) as e:
+                        error = e
+                    if error is not None:
+                        logger.warning(f"Dropped invalid line from MAIN: {line!r} ({error})")
+                        continue
 
                     logger.debug(f"Received: {line.decode()}")
+                    self._awaiting_reply_since = None  # MAIN is alive
                     # TODO: refactor using switch case
                     if message.command == 'ack':
                         self.handle_ack(message)
                     elif message.command == 'ready':
-                        logging.warning(f'Received ready message "{line.decode()}" outside of handshake.')
-                        self.send_message('ready:')
-                        self.handshakeCompleted.emit()
+                        # MAIN repeats its handshake frame until it has seen ours:
+                        # one may arrive after we finished. Answering it used to
+                        # start a ready / ready:loop exchange that killed this thread.
+                        logger.debug(f'Ignoring late handshake frame "{line.decode()}".')
                     elif message.command in ('starting', 'inited'):
-                        logging.warning(f"Warning, got {message.command}, this should be reserved to handshake.")
+                        # Only sent at boot: MAIN restarted under us and reset its
+                        # outputs. Not recovered silently, the session must stop.
+                        self._report_connection_lost(
+                            f"MAIN restarted (got '{message.command}' after the handshake)")
+                        break
+                    elif message.command == 'error':
+                        # e.g. "Seq mismatch(...)": a frame was lost or corrupted on the way to MAIN
+                        logger.warning(f"MAIN reported an error: {line.decode()}")
                     else:
                         if message.command == 'state':
                             state_value = message.decode_payload()[0]
@@ -268,6 +423,11 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
             except BufferError as e:
                 pass # FIXME: not sure if this exception is really needed
                 # logger.debug(f"Serial read_loop: {e}")
+
+            except (serial.SerialException, OSError) as e:
+                # Port gone (cable unplugged, board off) or closed under us.
+                self._report_connection_lost(f"read failed: {e}")
+                break
 
             except Exception as e:  # Detailed error message for debugging
                 html = f"""
@@ -288,12 +448,32 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
                 break  # or continue, depending on how you want to handle persistent errors
             time.sleep(0.001)  # slight delay to avoid busy looping
 
+    @staticmethod
+    def _is_handshake_ack(message: BeatBoxMessage) -> bool:
+        return str(message.payload).startswith('ready')
+
     def handle_ack(self, message: BeatBoxMessage):
-        if message.sequence == self.sequence:
-            logger.debug("Received ACK for last message.")
-        else:
-            logger.warning("Received ACK for unknown message.") # FIXME: handle this case
-            logger.debug(f"Received sequence: {message.sequence}, self.sequence: {self.sequence}")
+        """Match an ack with the frame it answers.
+
+        MAIN answers frames in order, so frames older than the acked one that
+        are still waiting were never acked: they are reported as such.
+        """
+        seq = message.sequence
+        if self._is_handshake_ack(message):
+            # MAIN acks a ready it received while already running (reconnect);
+            # handshake frames are not tracked in _unacked.
+            logger.debug(f"Ack for handshake (seq {seq}).")
+            return
+        if seq not in self._unacked:
+            logger.warning(f"Ack for seq {seq} matches no frame waiting for one "
+                           f"(waiting: {list(self._unacked)})")
+            return
+        while self._unacked:
+            waiting = self._unacked.popleft()
+            if waiting == seq:
+                logger.debug(f"Ack for seq {seq}.")
+                return
+            logger.warning(f"No ack from MAIN for frame seq {waiting}.")
     # def send_set_command(self, checked_pins, rgb_values):
     #     bitmask = sum(2**i for i, checked in enumerate(checked_pins) if checked)
     #
@@ -311,6 +491,7 @@ class BeatBoxCommunicator(QtCore.QObject):  # needs to inherit from QObject to u
     def close(self):
         """Stop the reader thread and close the serial port."""
         self._stop_flag = True
+        self._reply_watchdog.stop()
         if self._reader_thread is not None:
             self._reader_thread.join(timeout=1)
         if self.serial_port and self.serial_port.is_open:

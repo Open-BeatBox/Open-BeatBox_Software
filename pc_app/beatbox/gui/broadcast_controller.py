@@ -66,4 +66,4 @@ class BroadcastController(QObject):
 
     def broadcast_set_folder(self, folder: str) -> None:
         for unit in self.targets:
-            unit.experiment_manager.set_experiment_folder(folder)
+            unit.set_experiment_folder(folder)

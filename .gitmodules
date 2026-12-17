@@ -4,3 +4,9 @@
 [submodule "micropython/libs/ILI9341-parallel-TFT-driver-for-micropython"]
 	path = micropython/libs/ILI9341-parallel-TFT-driver-for-micropython
 	url = https://github.com/HughMaingauche/ILI9341-parallel-TFT-driver-for-micropython.git
+[submodule "micropython/libs/microPython_MCP2515"]
+	path = micropython/libs/microPython_MCP2515
+	url = https://github.com/zajili/microPython_MCP2515.git
+[submodule "micropython/libs/microPython_PCA9955B"]
+	path = micropython/libs/microPython_PCA9955B
+	url = https://github.com/zajili/microPython_PCA9955B.git

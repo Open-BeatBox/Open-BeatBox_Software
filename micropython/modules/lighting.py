@@ -24,8 +24,8 @@ CHANNEL_GROUPS = (IR_CHANNEL_GROUP, RED_CHANNEL_GROUP, WHITE_CHANNEL_GROUP)
 
 
 class LightingModule(ModuleManager):
-    def __init__(self):
-        super().__init__(module_name="LIGHTING")
+    def __init__(self, module_name="LIGHTING"):
+        super().__init__(module_name=module_name)
         self.led_driver = PCA9955(None, address=0x65)
         self.channel_groups = CHANNEL_GROUPS
         self.group_to_duty = {
@@ -139,11 +139,11 @@ class LightingModule(ModuleManager):
             next_group.set_state(self.led_driver, LedChannel.ON)
             await asyncio.sleep(1)
 
-def main():
-    lighting = LightingModule()
+def main(role="LIGHTING", instance=0):
+    lighting = LightingModule(module_name=role)
     asyncio.run(lighting.start_managers())
 
-# Deployed as :main.py the board runs this as __main__, so the module still
-# auto-starts; importing it (tests, REPL) no longer touches the hardware.
+# Boot goes through the generic main.py dispatcher; importing this module
+# (tests, REPL) must not touch the hardware.
 if __name__ == "__main__":
     main()

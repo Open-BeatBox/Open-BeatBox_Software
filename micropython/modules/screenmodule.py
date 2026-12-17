@@ -222,20 +222,36 @@ def draw_grid(thick: int = 1,
 
 TOUCH_DEBOUNCE_PERIOD_MS = 50  # debounce period in milliseconds
 
+class ScreenPattern:
+    """Copy of ``beatbox_protocol.screen_patterns.ScreenPattern`` (the reference).
+
+    Not imported from there: importing anything from the ``beatbox_protocol``
+    package compiles its ``message.py`` on the board, and the extra heap use
+    made ``import ILI9341`` fail with MemoryError on a screen in bench mode.
+    tests/test_screen_patterns.py checks that both stay identical.
+    """
+    FULL_BLACK = 0x0
+    BLINK      = 0x1
+    H_LINES    = 0x2
+    V_LINES    = 0x4
+    GRID       = 0x6
+    DIAG_TRBL  = 0x8
+    DIAG_TLBR  = 0x9
+    FULL_WHITE = 0xF
+
+
 class ScreenModule(ModuleManager):
-    PAT_BLACK = 0
-    PAT_WHITE = 1
-    PAT_BLINK = 2
-    PAT_VERTICAL = 3
-    PAT_HORIZONTAL = 4
-    PAT_GRID = 5
-    PAT_TRBL = 6
-    PAT_TLBR = 7
+    """Draws the pattern MAIN asks for and reports touches.
+
+    DISPLAY_PATTERN carries one ``beatbox_protocol.ScreenPattern`` code: the
+    app sets it on the four V2 pattern pins of a screen and MAIN forwards that
+    nibble unchanged, so this table is the only place a code becomes a drawing.
+    """
 
     def __init__(self, module_name="SCREEN_LEFT"):
         super().__init__(module_name=module_name)
         self.previous_pattern = None
-        self.current_pattern = self.PAT_BLACK
+        self.current_pattern = ScreenPattern.FULL_BLACK
         self.blink_period_ms = 200
         self._blink_on = False
         self._blink_next = time.ticks_ms()
@@ -245,14 +261,14 @@ class ScreenModule(ModuleManager):
         self._last_touch = time.ticks_ms()
 
         self.patterns = {
-            self.PAT_BLACK: draw_black,
-            self.PAT_WHITE: draw_white,
-            self.PAT_BLINK: draw_black,          # first frame; task drives the rest
-            self.PAT_VERTICAL: draw_vlines,
-            self.PAT_HORIZONTAL: draw_hlines,
-            self.PAT_GRID: draw_grid,
-            self.PAT_TRBL: draw_diagonal_lines_trbl,
-            self.PAT_TLBR: draw_diagonal_lines_tlbr,
+            ScreenPattern.FULL_BLACK: draw_black,
+            ScreenPattern.BLINK: draw_white,     # first frame; _update_once alternates white/black
+            ScreenPattern.H_LINES: draw_hlines,
+            ScreenPattern.V_LINES: draw_vlines,
+            ScreenPattern.GRID: draw_grid,
+            ScreenPattern.DIAG_TRBL: draw_diagonal_lines_trbl,
+            ScreenPattern.DIAG_TLBR: draw_diagonal_lines_tlbr,
+            ScreenPattern.FULL_WHITE: draw_white,
         }
 
         self.tasks.append(asyncio.create_task(self.update_pattern()))
@@ -291,38 +307,43 @@ class ScreenModule(ModuleManager):
         if target_module_id != self.id and target_module_id != ModuleMap.BROADCAST_ID:
             return
         if command == ScreenCommand.DISPLAY_PATTERN:
-            self.current_pattern = msg.data[0] if msg.data else 0
+            self.current_pattern = msg.data[0] if msg.data else ScreenPattern.FULL_BLACK
+
+    def _update_once(self, now):
+        """Draw a new pattern, or the next blink frame when it is due."""
+        pattern = self.current_pattern          # snapshot, ISR-safe
+        if pattern != self.previous_pattern:
+            self.previous_pattern = pattern
+            draw = self.patterns.get(pattern)
+            if draw is None:
+                print("Unknown pattern:", pattern)  # screen left as it was
+                return
+            print("Updating pattern to", pattern)
+            # BLINK starts on white: the draw above is its first frame.
+            self._blink_on = True
+            self._blink_next = time.ticks_add(now, self.blink_period_ms)
+            draw()
+            self._send_frame(priority=Priority.STATUS,
+                             msg_type=MessageType.RESPONSE_MODULE,
+                             command=ScreenCommand.DISPLAY_PATTERN,
+                             payload=bytearray([pattern]))
+        elif pattern == ScreenPattern.BLINK and time.ticks_diff(now, self._blink_next) >= 0:
+            self._blink_next = time.ticks_add(now, self.blink_period_ms)
+            self._blink_on = not self._blink_on
+            draw_white() if self._blink_on else draw_black()
 
     async def update_pattern(self):
         while True:
-            pattern = self.current_pattern          # snapshot, ISR-safe
-            if pattern != self.previous_pattern:
-                print("Updating pattern to", pattern)
-                self.previous_pattern = pattern
-                self._blink_on = False
-                self._blink_next = time.ticks_ms()
-                if pattern >= len(self.patterns):
-                    print("Unknown pattern:", pattern)
-                    continue
-                self.patterns[pattern]()
-                self._send_frame(priority=Priority.STATUS,
-                                 msg_type=MessageType.RESPONSE_MODULE,
-                                 command=ScreenCommand.DISPLAY_PATTERN,
-                                 payload=bytearray([pattern]))
-            elif pattern == self.PAT_BLINK and \
-                 time.ticks_diff(time.ticks_ms(), self._blink_next) >= 0:
-                self._blink_next = time.ticks_ms() + self.blink_period_ms
-                self._blink_on = not self._blink_on
-                draw_white() if self._blink_on else draw_black()
+            self._update_once(time.ticks_ms())
             await asyncio.sleep(0.01)
 
-def main():
+def main(role="SCREEN_LEFT", instance=0):
     tft.begin()
-    screen = ScreenModule(module_name="SCREEN_RIGHT")
+    screen = ScreenModule(module_name=role)
     asyncio.run(screen.start_managers())
 
 
-# Deployed as :main.py the board runs this as __main__, so the module still
-# auto-starts; importing it (tests, REPL) no longer touches the hardware.
+# Boot goes through the generic main.py dispatcher; importing this module
+# (tests, REPL) must not touch the hardware.
 if __name__ == "__main__":
     main()

@@ -7,8 +7,8 @@ from typing import Dict, Any, Optional
 from qtpy import QtWidgets
 
 from beatbox.experiment_managers.base import BaseExperimentManager, SConfig
-from beatbox.experiment_managers.types import SubjectInfo, Edge, Phase, PhaseSpec
-from beatbox.comm.pin_config import PinConfig
+from beatbox.experiment_managers.types import SubjectInfo, Phase, PhaseSpec
+from beatbox.comm.edges import Edge
 
 
 class S1Config(SConfig):
@@ -31,12 +31,10 @@ class BeatBoxExperimentManagerS1(BaseExperimentManager):
     """
     stage_number = 1
 
-    def __init__(self, experiment_folder, communicator,
-                 main_window=None, actuator_pins_cfg: PinConfig = None,
-                 subject_info: SubjectInfo = None):
-        super().__init__(experiment_folder, communicator, main_window, actuator_pins_cfg, subject_info=subject_info)
-        self.config = S1Config(Path(__file__).parent.parent)
-        self.config.load()
+    def __init__(self, experiment_folder, hw, main_window=None, subject_info: SubjectInfo = None):
+        super().__init__(experiment_folder, hw, main_window, subject_info=subject_info)
+        self.config = S1Config()
+        self._load_config()
 
         self._reward_left = 0
 
@@ -98,8 +96,7 @@ class BeatBoxExperimentManagerS1(BaseExperimentManager):
     def _phase_iti(self):
         # TODO: check which one between defaults and screens off is more relevant
         # turn everything off
-        # self.turn_off_screens()
-        self.set_outputs(default=True, flush=True)  # Force defaults
+        self.hw.apply_defaults(flush=True)  # Force defaults
         self.waiting_for_pellet_retrieval = False
         self._emit_trial_data()
 
@@ -110,7 +107,7 @@ class BeatBoxExperimentManagerS1(BaseExperimentManager):
 
     def _phase_deliver_pellet(self):
         # don't deliver a reward if somehow there's already something there
-        if not self.sensors_pins_config._current_states["nose_poke"]:
+        if not self.hw.sensor_state('nose_poke'):
             self._force_advance_to_wait_pellet()
             return
         self.waiting_for_pellet_delivery = True
@@ -120,7 +117,7 @@ class BeatBoxExperimentManagerS1(BaseExperimentManager):
 
     # FIXME: see below
     def _phase_wait_pellet(self):
-        if not self.sensors_pins_config._current_states["nose_poke"]:  # somehow there's already a pellet
+        if not self.hw.sensor_state('nose_poke'):  # somehow there's already a pellet
             self._force_advance_to_wait_pellet()
             return
 
@@ -137,8 +134,7 @@ class BeatBoxExperimentManagerS1(BaseExperimentManager):
         self.waiting_for_pellet_retrieval = True
         self.pellet_delivery_loop_count = 0  # reset for next trial
         self.pelletDeliveryAlert.emit(self.pellet_delivery_loop_count)
-        payload = self.actuator_pins_cfg.mask()  # screens off
-        self.emit_payload_ready(payload)
+        self.hw.all_off(flush=False)  # screens off (and every other output)
 
         if self.stage_number == 'S1':
             self.log(logging.DEBUG, f'Starting trial {self.n_pellets_retrieved + 1} of {self.config.n_trials}')
@@ -197,16 +193,12 @@ class BeatBoxExperimentManagerS1(BaseExperimentManager):
     def set_experiment_folder(self, experiment_folder):
         self.experiment_folder = experiment_folder
         Path(experiment_folder).mkdir(parents=True, exist_ok=True)
-        self._setup_logging()
-        if self.config.s_level == 'S1':
-            self._setup_file_logging(with_light_logger=False)
-        else:
-            self._setup_file_logging(with_light_logger=True)
+        self._load_config()
+        self._setup_logging()  # the CSV files are opened at start, in the session folder
 
     def log(self, level: int, message: str, state_bits: Optional[Dict[str, Any]] = None):
         BaseExperimentManager.log(self, level, message)
-        state_bits = state_bits if state_bits is not None else self._get_sensor_bits_from_state_value(
-            self._last_state_value)
+        state_bits = state_bits if state_bits is not None else self.hw.sensors.bits
         if self.csv_logger:
             self.csv_logger.log(
                 stage=self.stage_number,
@@ -228,18 +220,11 @@ class BeatBoxExperimentManagerS1(BaseExperimentManager):
         self.main_window.n_trials_spinbox.valueChanged.connect(self.handle_n_trials_changed)
         self.main_window.inter_trial_spinbox.valueChanged.connect(self.handle_inter_trial_interval_changed)
 
-    def _mask(self, *names: str) -> list[int]:
-        """
-        Wrapper around ``PinConfig.mask`` so event-handlers can build the
-        two-byte Beat‐Box payload from **cfg names** (‘reward’, ‘left_pattern_1’ …)
-        without touching PinConfig directly.
-        """
-        return self.actuator_pins_cfg.mask(*names)
-
     def handle_n_trials_changed(self, value):
         self.config.n_trials = value
         self.config.set('n_trials', value)
         self.config.write()
+        self.log(logging.INFO, f'Config changed from the GUI: n_trials = {value}')
 
     def handle_inter_trial_interval_changed(self, value):
         if value is None:
@@ -247,4 +232,5 @@ class BeatBoxExperimentManagerS1(BaseExperimentManager):
         self.config.inter_trial_interval = value
         self.config.set('inter_trial_interval', value)
         self.config.write()
+        self.log(logging.INFO, f'Config changed from the GUI: inter_trial_interval = {value}')
         self._phase_table[Phase.ITI].set_timeout(value)

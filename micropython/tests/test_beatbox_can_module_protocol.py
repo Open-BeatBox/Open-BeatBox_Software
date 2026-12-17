@@ -3,6 +3,10 @@ import pathlib
 import sys
 import types
 
+import asyncio
+
+_REAL_CREATE_TASK = asyncio.create_task
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "libs"))
 
@@ -86,7 +90,14 @@ def test_scan_request_replies_with_idle_status(monkeypatch):
         beatbox_module.MessageType.REQUEST_COMMON,
         beatbox_module.CommonCommand.SCAN,
     )
-    manager.command_handler(_fake_message(scan_request_id))
+    monkeypatch.setattr(beatbox_module.asyncio, "create_task", _REAL_CREATE_TASK)
+
+    async def drive():
+        manager.command_handler(_fake_message(scan_request_id))
+        assert manager.can_manager.sent == []  # reply is staggered, not immediate
+        await asyncio.sleep(0.05)
+
+    asyncio.run(drive())
 
     assert manager.status == beatbox_module.ModuleStatus.IDLE
     assert manager.can_manager.sent == [

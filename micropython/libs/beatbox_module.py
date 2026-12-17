@@ -9,6 +9,11 @@ except ImportError:
             self.address = address
             self.mask = mask
 
+try:
+    import bb_bench
+except ImportError:          # not deployed (production) or protocol too old
+    bb_bench = None
+
 from can_manager import CanManager
 from can_protocol import (
     CommonCommand,
@@ -75,6 +80,12 @@ class ModuleManager:
     and can extend functionality by overriding methods.
     """
     def __init__(self, module_name: str = "GENERIC"):
+        # Per-frame REPL print in can_msg_echo_on_serial, off in production.
+        # tools/bench.json leaves it unchanged ("echo_rx": null) so the bench
+        # measures the production setting; "!B SET ECHO 1" switches it on to
+        # measure its cost (bench F1).
+        self.ECHO_RX = False
+
         self.can_led = None
         self._can_led_state = False
         self.user_button = None
@@ -101,19 +112,25 @@ class ModuleManager:
             command=CommonCommand.GET_STATUS,
         )
 
-        # Only pin maps that declare the MCP25625 STBY/RESET lines (MAIN for now) get them driven.
-        can_control_pins = {}
-        for key, attr in (("standby_pin", "CAN_STANDBY"), ("reset_pin", "CAN_RESET")):
-            pin = getattr(self.pin_map, attr, None)
-            if pin is not None:
-                can_control_pins[key] = pin
-        self.can_manager = CanManager(can_id=self.can_id, debug=True, led=self.can_led, **can_control_pins)
+        # debug=True makes the MCP2515 driver print on filter setup and, on the
+        # read_message() fallback path, on every received frame.
+        self.can_manager = CanManager(can_id=self.can_id, debug=False, led=self.can_led)
         assert self.id is not None
-        module_match = self.build_module_match(self.id)
-        broadcast_match = self.build_module_match(ModuleMap.BROADCAST_ID)
+
+        self.echo_rx = self.ECHO_RX
+        self.bench = None
+        if bb_bench is not None and bb_bench.CONFIG.enabled:
+            self.bench = bb_bench.BenchAgent(self)
+            if bb_bench.CONFIG.echo_rx is not None:
+                self.echo_rx = bb_bench.CONFIG.echo_rx
+
+        matches = [self.build_module_match(self.id),
+                   self.build_module_match(ModuleMap.BROADCAST_ID)]
+        if self.bench is not None:
+            matches.append(self.build_module_match(ModuleMap.BENCH_ID))
         configure_filters = getattr(self.can_manager, "configure_filters", None)
         if callable(configure_filters):
-            configure_filters([module_match, broadcast_match])
+            configure_filters(matches)
 
         print(f"Module initialized: NAME={module_name}, ID={self.id}")
         self.can_manager.register_rx_callback(self.can_msg_echo_on_serial)
@@ -159,8 +176,11 @@ class ModuleManager:
             await asyncio.sleep(self.heartbeat_interval)
 
     def can_msg_echo_on_serial(self, msg):
-        # TODO: check if serial manager exists and available
-        print(f'In {self.status}, received from CAN_ID={msg.id}, data={list(msg.data)}')
+        if self.echo_rx:
+            print(f'In {self.status}, received from CAN_ID={msg.id}, data={list(msg.data)}')
+        bench = self.bench
+        if bench is not None and bench.on_can(msg):
+            return
         self.command_handler(msg)
 
     def _is_targeted_to_me(self, target_module_id):
@@ -223,6 +243,31 @@ class ModuleManager:
     def on_reset_requested(self, delay_ms):
         print(f"RESET_REQUESTED delay_ms={delay_ms}")
 
+    def _send_scan_response(self):
+        self._send_frame(
+            priority=Priority.STATUS,
+            msg_type=MessageType.RESPONSE_COMMON,
+            command=CommonCommand.SCAN,
+            payload=bytearray([ModuleStatus.to_code(self.status)]),
+        )
+
+    async def _delayed_scan_response(self, delay_s):
+        if delay_s > 0:
+            await asyncio.sleep(delay_s)
+        self._send_scan_response()
+
+    def _schedule_scan_response(self):
+        """Stagger the SCAN reply by module id so modules don't answer at once."""
+        delay_s = 0.010 * self.id if self.id is not None else 0
+        if delay_s <= 0:
+            self._send_scan_response()
+            return
+        try:
+            asyncio.create_task(self._delayed_scan_response(delay_s))
+        except Exception:
+            # No running event loop (host tests, synchronous use): reply immediately.
+            self._send_scan_response()
+
     def command_handler(self, msg):
         """Handle incoming commands - to be overridden by child classes"""
         priority, target_module_id, msg_type, command = parse_identifier(msg.id)
@@ -233,12 +278,8 @@ class ModuleManager:
         if msg_type == MessageType.REQUEST_COMMON and command == CommonCommand.SCAN:
             if self.status == ModuleStatus.INIT:
                 self.status = ModuleStatus.IDLE
-            self._send_frame(
-                priority=Priority.STATUS,
-                msg_type=MessageType.RESPONSE_COMMON,
-                command=CommonCommand.SCAN,
-                payload=bytearray([ModuleStatus.to_code(self.status)]),
-            )
+
+            self._schedule_scan_response()
             return
 
         if msg_type == MessageType.REQUEST_COMMON and command == CommonCommand.GET_STATUS:

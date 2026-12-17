@@ -14,8 +14,8 @@ class IRBarrierModule(ModuleManager):
     SEND_COALESCE_MS = 10 # drain/flush cadence
     BUFF_SIZE = 64
 
-    def __init__(self):
-        super().__init__(module_name="IR_BARRIER")
+    def __init__(self, module_name="IR_BARRIER"):
+        super().__init__(module_name=module_name)
 
         self.sensors = []
 
@@ -91,40 +91,47 @@ class IRBarrierModule(ModuleManager):
         return mask
 
     async def _event_sender_task(self):
+        # Runs every SEND_COALESCE_MS, with or without new edges: the IRQ
+        # handler only records edges, this task sends them.
         while True:
             await asyncio.sleep(self.SEND_COALESCE_MS / 1000)
 
-            events = self._buf_pop_all()
-            if not events:
-                continue
-
             # ensure chronological order if multiple IRQs landed close together
+            events = self._buf_pop_all()
             events.sort(key=lambda e: e[0])
-            mask_changed = 0
 
             for ts_us, line_index, broken in events:
-                # debounce/state-change filter per line:
                 if broken == self._last_broken[line_index]:
                     continue  # no logical state change
-
                 # require minimum time between accepted changes for this line
                 if bb_ticks.ticks_diff(ts_us, self._last_accept_us[line_index]) < self.DEBOUNCE_US:
                     continue
+                self._accept(line_index, broken, ts_us)
 
-                # accept change
-                self._last_broken[line_index] = broken
-                self._last_accept_us[line_index] = ts_us
-                self.last_triggered_line = line_index
-                mask_changed |= (1 << line_index)
+            # Catch-up, every pass: an edge dropped above (beam restored
+            # < DEBOUNCE_US after a break) or lost (buffer full) is never seen
+            # again; send the pin's level once the debounce time has elapsed.
+            # A short break thus gives "broken", then "clear" 10-20 ms later.
+            now = bb_ticks.ticks_us()
+            for line_index, sensor in enumerate(self.sensors):
+                broken = (sensor.value() == 0)
+                if broken == self._last_broken[line_index]:
+                    continue
+                if bb_ticks.ticks_diff(now, self._last_accept_us[line_index]) < self.DEBOUNCE_US:
+                    continue
+                self._accept(line_index, broken, now)
 
-                # send an EVENT for the accepted transition in order
-                # payload: [line_index, 1] for broken, [line_index, 0] for clear
-                self._send_frame(
-                    priority=Priority.EVENT,
-                    msg_type=MessageType.RESPONSE_MODULE,
-                    command=IRBarrierCommand.BARRIER_EVENT,
-                    payload=bytearray([line_index, 1 if broken else 0]),
-                )
+    def _accept(self, line_index, broken, ts_us):
+        self._last_broken[line_index] = broken
+        self._last_accept_us[line_index] = ts_us
+        self.last_triggered_line = line_index
+        # payload: [line_index, 1] for broken, [line_index, 0] for clear
+        self._send_frame(
+            priority=Priority.EVENT,
+            msg_type=MessageType.RESPONSE_MODULE,
+            command=IRBarrierCommand.BARRIER_EVENT,
+            payload=bytearray([line_index, 1 if broken else 0]),
+        )
 
     def _send_status(self):
         # payload: [mask, last_triggered_line]
@@ -153,12 +160,12 @@ class IRBarrierModule(ModuleManager):
             await asyncio.sleep(0.1)
 
 
-def main():
-    ir_barrier = IRBarrierModule()
+def main(role="IR_BARRIER", instance=0):
+    ir_barrier = IRBarrierModule(module_name=role)
     asyncio.run(ir_barrier.start_managers())
 
 
-# Deployed as :main.py the board runs this as __main__, so the module still
-# auto-starts; importing it (tests, REPL) no longer touches the hardware.
+# Boot goes through the generic main.py dispatcher; importing this module
+# (tests, REPL) must not touch the hardware.
 if __name__ == "__main__":
     main()

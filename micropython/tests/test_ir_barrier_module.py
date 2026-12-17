@@ -297,6 +297,27 @@ def test_bouncing_edges_are_filtered_out(ir_barrier_env):
     assert [bytes(frame["data"]) for frame in module.can_manager.sent] == [bytes([line, 1])]
 
 
+def test_short_break_is_followed_by_clear_once_debounce_elapsed(ir_barrier_env):
+    _beatbox_module, ir_barrier, clock = ir_barrier_env
+
+    module = ir_barrier.IRBarrierModule()
+    line = _line(module, 2)
+
+    clock.advance_us(module.DEBOUNCE_US)
+    module.sensors[line].break_beam()
+    # beam restored before the debounce window elapsed: this edge is dropped
+    clock.advance_us(module.DEBOUNCE_US // 10)
+    module.sensors[line].clear_beam()
+    _flush_events(module)
+    assert [bytes(f["data"]) for f in module.can_manager.sent] == [bytes([line, 1])]
+
+    # once the window has elapsed, the line is reconciled with the pin
+    clock.advance_us(module.DEBOUNCE_US)
+    _flush_events(module, expected_frames=2)
+    assert [bytes(f["data"]) for f in module.can_manager.sent] == [
+        bytes([line, 1]), bytes([line, 0])]
+
+
 def test_status_request_returns_mask_and_last_triggered_line(ir_barrier_env):
     beatbox_module, ir_barrier, clock = ir_barrier_env
 

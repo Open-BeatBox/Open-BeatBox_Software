@@ -16,6 +16,7 @@ from can_protocol import (
     ModuleMap,
     NosepokeCommand,
     ScreenCommand,
+    BenchCommand,
     parse_identifier,
 )
 
@@ -33,6 +34,9 @@ CAN_LED_STATE = "CAN_LED_STATE"
 USER_BUTTON = "USER_BUTTON"
 REQUEST = "REQUEST"       # any request seen on the bus; observability only
 UNKNOWN = "UNKNOWN"
+
+BENCH = "BENCH"           # bench replies (bench mode only)
+
 
 STATUS_NAMES = {0: "INIT", 1: "IDLE", 2: "ACTIVE", 3: "ERROR"}
 STATUS_ERROR_CODE = 3
@@ -88,8 +92,11 @@ def _decode_common_response(prio, module_id, command, data):
 
 
 def _decode_module_response(prio, module_id, command, data):
+    if command == BenchCommand.REPLY:      # reserved on every module
+        return Event(BENCH, module_id, prio=prio, data=bytes(data))
     return _MODULE_RESPONSE.get(module_id, _unknown_decoder)(
         prio, module_id, command, data)
+
 
 
 def _decode_generic_response(prio, module_id, command, data):

@@ -14,3 +14,6 @@ Thumbs.db
 
 # Test caches
 .pytest_cache/
+
+# Bench reports written by micropython/tools/bench_pc.py (raw data, host names)
+micropython/bench_results/

@@ -8,14 +8,17 @@ Knows nothing about CAN, intents or transports. Injected by V2Frontend:
 import asyncio
 
 import bb_ticks
+import bb_version
 from bb_v2_emulator import BeatBoxV2Emulator
 
 try:
+    from beatbox_protocol import __version__ as PROTOCOL_VERSION
     from beatbox_protocol.crc import crc8
     from beatbox_protocol.message import BeatBoxMessage
 except ImportError:
     from crc import crc8
     from message import BeatBoxMessage
+    PROTOCOL_VERSION = "unknown"
 
 WAIT_MS = 1000
 
@@ -32,7 +35,6 @@ class V2WireCodec:
         self.send_line = None          # injected by V2Frontend
         self.on_output_change = None   # injected by V2Frontend
         self.handshake_status = self.STARTING_STATUS
-        self.status = ""
         self.seq_nb = 0
         self._startup_frames_sent = False
         self._wait_until = None
@@ -107,24 +109,53 @@ class V2WireCodec:
         self._send_raw("inited:")
         self._startup_frames_sent = True
 
+    def _send_handshake_status(self, received):
+        """``status=WAITING`` until the app's ready arrived, then ``status=RECEIVED``.
+
+        The app only considers the handshake done on RECEIVED, and sends its
+        ready again on every WAITING (its first one is lost if it was sent
+        while MAIN was still booting).
+        """
+        # proto/build/mpy let the app log what MAIN runs and check that both
+        # sides use compatible beatbox_protocol versions.
+        self._send_raw("ready:handshake(status=%s,proto=%s,build=%s,mpy=%s)" % (
+            "RECEIVED" if received else "WAITING",
+            PROTOCOL_VERSION, bb_version.BUILD, bb_version.MPY))
+
     async def handshaker(self):
         """Emit startup and ready frames. Caller gates on transport readiness."""
         self.send_startup_frames()
         while self.handshake_status != self.HANDSHAKE_DONE_STATUS:
-            self._send_raw("ready:handshake(status=%s)" % self.status)
-            if self.handshake_status == self.HANDSHAKE_RECEIVED_STATUS:
+            received = self.handshake_status == self.HANDSHAKE_RECEIVED_STATUS
+            self._send_handshake_status(received)
+            if received:
                 self.handshake_status = self.HANDSHAKE_DONE_STATUS
                 print("Handshake completed")
                 break
             await asyncio.sleep(0.5)
 
     def process_handshake(self, message):
-        """Firmware parity: handshake only checks incoming startswith('ready:')."""
+        """Firmware parity: handshake only checks incoming startswith('ready:').
+
+        The app's ``ready`` carries the first sequence number of the session:
+        the next frame is expected one after it. Without this, the first
+        ``set`` after every handshake was answered with a Seq mismatch error.
+        """
         if message.startswith("ready:"):
+            self._sync_seq_on_ready(message)
             self.handshake_status = self.HANDSHAKE_RECEIVED_STATUS
             print("Handshake received!")
         else:
             print("Received in handshake:\n%s\n" % message)
+
+    def _sync_seq_on_ready(self, message):
+        """Take the sequence number of a valid framed ``ready`` as the reference."""
+        if not self._is_crc_valid(message):
+            return
+        try:
+            self.seq_nb = (self._extract_seq_nb(message) + 1) % 256
+        except ValueError:
+            pass
 
     # ─── inbound ─────────────────────────────────────────────
 
@@ -167,13 +198,16 @@ class V2WireCodec:
             payload += "_from%s" % self.emulator.get_output_pin_states_as_word()
         self._send_framed(payload, with_seq_nb=True, data_type="s")
 
-    def _parse_and_set_output_states(self, full_message):
+    @staticmethod
+    def _parse_set_word(full_message):
+        """The 16-bit output word of a ``set:`` frame; ValueError if malformed."""
         payload_start = len("set:") + 3   # datatype + two-char sequence
-        if len(full_message) < payload_start + 4:
-            return
-        high_byte = int(full_message[payload_start:payload_start + 2], 16)
-        low_byte = int(full_message[payload_start + 2:payload_start + 4], 16)
-        pin_states_word = (high_byte << 8) | low_byte
+        # payload = 4 hex digits, then the 2-digit CRC
+        if len(full_message) != payload_start + 4 + 2:
+            raise ValueError("set payload must be 4 hex digits")
+        return int(full_message[payload_start:payload_start + 4], 16)
+
+    def _set_output_states(self, pin_states_word):
         changed = self.emulator.set_output_states_from_word(pin_states_word)
         if changed and self.on_output_change:
             self.on_output_change(dict(self.emulator.output_pin_states), changed)
@@ -196,9 +230,24 @@ class V2WireCodec:
             self._signal_error("Seq mismatch", message)
             return
 
-        if seq_nb != self.seq_nb:
+        if message.startswith("ready:"):
+            # The app (re)connected without MAIN rebooting: its ready restarts
+            # the numbering, which is not an error.
+            self.seq_nb = seq_nb
+        elif seq_nb != self.seq_nb:
+            # A frame from the app was lost or duplicated.
             self._signal_error("Seq mismatch", message)
             self.seq_nb = seq_nb
+
+        pin_states_word = None
+        if message.startswith("set:"):
+            # Parse before acking: an ack means the outputs will be applied.
+            try:
+                pin_states_word = self._parse_set_word(message)
+            except ValueError:
+                self._signal_error("Invalid payload", message)
+                self.increment_seq_nb()   # the frame was received: keep the count
+                return
 
         # The ack deliberately echoes the OLD output word, so it must come
         # before the emulator is updated.
@@ -206,7 +255,10 @@ class V2WireCodec:
         self.increment_seq_nb()
 
         if message.startswith("ready:"):
-            self._send_framed("ready:loop", with_seq_nb=False, data_type="s")
+            # The app (re)connected while MAIN was running: confirm the same
+            # way as at boot. (Was "ready:sloop<crc>", which the app could
+            # not parse, so reconnecting without resetting MAIN timed out.)
+            self._send_handshake_status(received=True)
             return
 
         if message.startswith("wait:"):
@@ -214,8 +266,8 @@ class V2WireCodec:
             self._wait_until = bb_ticks.ticks_ms() + WAIT_MS
             return
 
-        if message.startswith("set:"):
-            self._parse_and_set_output_states(message)
+        if pin_states_word is not None:
+            self._set_output_states(pin_states_word)
             self._send_framed("done:%s" % self._to_hex(self.seq_nb - 1),
                               with_seq_nb=False, data_type="s")
 
